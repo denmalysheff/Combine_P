@@ -1,9 +1,17 @@
 import pandas as pd
 import streamlit as st
 import io
+import os
 from datetime import datetime
 from openpyxl.styles import Alignment, Font, Border, Side
 from openpyxl.utils import get_column_letter
+
+# Импорт автономного модуля БД для работы с историей повторов
+try:
+    from db_manager import TrackDatabase
+    HAS_DB_MODULE = True
+except ImportError:
+    HAS_DB_MODULE = False
 
 def normalize_column_name(col):
     """Нормализует имя столбца или вкладки для защиты от ошибок раскладки (РУС/ENG) и пробелов"""
@@ -46,7 +54,8 @@ def safe_int(value, default=0):
     except ValueError:
         return default
 
-def process_track_data(uploaded_file, inc_bridge_objects=False, inc_is=False,
+def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=True,
+                       inc_bridge_objects=False, inc_is=False,
                        inc_dnprof=False, inc_pru=False, inc_anp=False, inc_zaz=False, inc_rshk=False):
     try:
         xl = pd.ExcelFile(uploaded_file)
@@ -153,6 +162,44 @@ def process_track_data(uploaded_file, inc_bridge_objects=False, inc_is=False,
 
     df_defects = df_defects[df_defects.apply(keep_by_checkbox, axis=1)].copy()
 
+    # --- БЛОК АНАЛИЗА ПОВТОРОВ ИЗ БАЗЫ ДАННЫХ (БД) ---
+    df_defects['repeat_info'] = ""
+    if use_history and HAS_DB_MODULE and not df_defects.empty:
+        try:
+            db_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'track_history.db')
+            if not os.path.exists(os.path.dirname(db_path)):
+                db_path = 'track_history.db'
+                
+            db = TrackDatabase(db_path=db_path)
+            
+            # Подготовка унифицированных названий полей для передачи в модуль БД
+            df_db_input = df_defects.copy()
+            df_db_input['km'] = df_db_input['MATCH_КМ']
+            df_db_input['meter'] = df_db_input[col_meter].apply(safe_int) if col_meter else 0
+            df_db_input['defect_type'] = df_db_input['TMP_DEF_UPPER']
+            df_db_input['degree'] = df_db_input['INT_СТЕПЕНЬ']
+            df_db_input['amplitude'] = df_db_input[col_ampl].apply(safe_int) if col_ampl else 0
+            df_db_input['length'] = df_db_input[col_len].apply(safe_int) if col_len else 0
+            
+            # Обработка по каждому направлению и пути
+            processed_chunks = []
+            for (dir_val, path_val), group in df_db_input.groupby([col_kodnapr if col_kodnapr in df_db_input else 'MATCH_ПУТЬ', 'MATCH_ПУТЬ']):
+                analyzed_group = db.process_and_save_run(
+                    df_current=group,
+                    run_date=run_date_str,
+                    direction_code=str(dir_val),
+                    path_num=str(path_val),
+                    filename=getattr(uploaded_file, 'name', 'KVL_File.xlsx'),
+                    tolerance_m=10
+                )
+                processed_chunks.append(analyzed_group)
+                
+            if processed_chunks:
+                df_defects = pd.concat(processed_chunks, axis=0)
+        except Exception as db_err:
+            st.warning(f"⚠️ Предупреждение: не удалось выполнить сопоставление с базой повторов ({db_err})")
+            df_defects['repeat_info'] = ""
+
     # --- ПРОВЕРКА ОГРАНИЧЕНИЙ ДЛЯ 2 СТЕПЕНИ (2к3ст) ---
     def check_is_2_pr(row):
         if row['IS_SPECIAL_PARAM']: return False 
@@ -174,7 +221,6 @@ def process_track_data(uploaded_file, inc_bridge_objects=False, inc_is=False,
 
     # --- ДОПОЛНИТЕЛЬНЫЕ ФИЛЬТРЫ ВЫБОРКИ ---
     if col_defect:
-        # 1. Включить просадки на ИС
         if col_is and inc_is:
             df_defects['IS_PROSADKA_IS'] = (
                 df_defects['TMP_DEF_UPPER'].isin(['ПР.Л', 'ПР.П', 'ПР Л', 'ПР П']) & 
@@ -184,7 +230,6 @@ def process_track_data(uploaded_file, inc_bridge_objects=False, inc_is=False,
         else:
             df_defects['IS_PROSADKA_IS'] = False
             
-        # 2. Критическое уширение колеи от 1545 мм
         if col_ampl:
             df_defects['IS_USH_CRITICAL'] = (
                 df_defects['TMP_DEF_UPPER'].isin(['УШ', 'УШ.']) & 
@@ -193,7 +238,6 @@ def process_track_data(uploaded_file, inc_bridge_objects=False, inc_is=False,
         else:
             df_defects['IS_USH_CRITICAL'] = False
 
-        # 3. Включить просадки > 20 мм на мостах или объектах
         if inc_bridge_objects and col_ampl and (col_most or col_obk):
             is_bridge = df_defects[col_most].apply(safe_int) == 1 if col_most else False
             is_object = df_defects[col_obk].apply(safe_int) == 1 if col_obk else False
@@ -246,13 +290,16 @@ def process_track_data(uploaded_file, inc_bridge_objects=False, inc_is=False,
             length = str(safe_int(row[col_len])) if col_len else "0"
             def_score = str(safe_int(row[col_score_def])) if col_score_def else "0"
             
+            # Вклеивание информации о повторе (из БД)
+            rep_info = f" {row['repeat_info']}" if 'repeat_info' in row and pd.notna(row['repeat_info']) and row['repeat_info'] != '' else ""
+            
             tags = []
             if col_obk and pd.notna(row[col_obk]) and str(row[col_obk]).strip() not in ['0', '0.0', '', '-']: tags.append("обк")
             if col_most and pd.notna(row[col_most]) and str(row[col_most]).strip() not in ['0', '0.0', '', '-']: tags.append("м")
             if col_is and pd.notna(row[col_is]) and str(row[col_is]).strip() not in ['0', '0.0', '', '-']: tags.append("ис")
             
             tag_str = " " + " ".join(tags) if tags else ""
-            desc = f"{m_val}-{def_type} {deg_str} {ampl}/{length}{tag_str.lower()} {def_score}б."
+            desc = f"{m_val}-{def_type} {deg_str} {ampl}/{length}{tag_str.lower()} {def_score}б.{rep_info}"
             list_desc.append(desc)
             
         final_text = ", ".join(list_desc) if list_desc else ""
@@ -320,7 +367,6 @@ def process_track_data(uploaded_file, inc_bridge_objects=False, inc_is=False,
         digits = ''.join(c for c in str(name) if c.isdigit())
         return int(digits) if digits else 999
 
-    # Исправлено: теперь группировка и сортировка идут строго по полю 'ПД' из твоего кода
     final_df['ПД'] = final_df['ПД'].astype(str).str.strip()
     unique_pds = [x for x in final_df['ПД'].unique() if x not in ['', 'nan', 'None']]
     unique_pds_sorted = sorted(unique_pds, key=pd_sheet_sort_key)
@@ -328,7 +374,6 @@ def process_track_data(uploaded_file, inc_bridge_objects=False, inc_is=False,
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
         for pd_name in unique_pds_sorted:
-            # Исправлено: фильтрация по ПД вместо Околотка
             df_pd = final_df[final_df['ПД'] == pd_name].copy()
             df_pd.sort_values(by=['Направление', 'Путь', 'Км'], ascending=[True, True, True], inplace=True)
             
@@ -413,14 +458,26 @@ def process_track_data(uploaded_file, inc_bridge_objects=False, inc_is=False,
     processed_data = output.getvalue()
     return processed_data
 
-# --- Веб-Интерфейс Streamlit (Твои тексты КВЛ-П полностью сохранены) ---
-st.set_page_config(page_title="ЧП-22 Планирование", layout="wide")
-st.title("🚂 ЧП-22 Планирование")
-st.subheader("Формирование плана устранения отступлений")
+# --- Веб-Интерфейс Streamlit ---
+st.set_page_config(page_title="ПЧ-22 Планирование", layout="wide")
+st.title("🚂 ПЧ-22 Планирование")
+st.subheader("Формирование плана устранения отступлений с учетом повторов")
 
 uploaded_file = st.file_uploader("Выберите исходный Excel-файл КВЛ-П", type=["xlsx", "xls"])
 
-st.markdown("### 🛠️ Настройки включаемых в analysis параметров путеизмерителя (по умолчанию отключены):")
+st.markdown("### 📅 Настройки прохода вагона и базы истории повторов:")
+c_date, c_hist = st.columns([1, 2])
+
+with c_date:
+    run_date = st.date_input("Дата прохода вагона-путеизмерителя", value=datetime.today())
+    run_date_str = run_date.strftime("%Y-%m-%d")
+
+with c_hist:
+    use_history = st.checkbox("Учитывать и накапливать историю повторов в базе данных (SQLite)", value=True)
+    if not HAS_DB_MODULE and use_history:
+        st.info("💡 Модуль 'db_manager.py' не найден рядом с приложением. Чтобы включить повторы, положите файл 'db_manager.py' в корень проекта.")
+
+st.markdown("### 🛠️ Настройки включаемых в анализ параметров путеизмерителя (по умолчанию отключены):")
 col1, col2 = st.columns(2)
 
 with col1:
@@ -435,11 +492,13 @@ with col2:
     inc_rshk = st.checkbox("Включить разность ширины колеи (РШК)", value=False)
 
 if uploaded_file is not None:
-    if st.button("Сформировать План-График ЧП-22", type="primary"):
-        with st.spinner("⏳ Выполняется формирование строгих печатных форм для А3..."):
+    if st.button("Сформировать План-График ПЧ-22", type="primary"):
+        with st.spinner("⏳ Выполняется анализ и формирование печатных форм для А3..."):
             try:
                 excel_data = process_track_data(
                     uploaded_file, 
+                    run_date_str=run_date_str,
+                    use_history=use_history,
                     inc_bridge_objects=inc_bridge_objects,
                     inc_is=inc_is,
                     inc_dnprof=inc_dnprof,
