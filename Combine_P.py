@@ -68,5 +68,5 @@ with col5:
     st.subheader("👥 План устранения отступлений")
     st.write("Формирование плана.")
     if st.button("Начать", key="btn5", use_container_width=True):
-        st.switch_page("pages/5_Staff.py")
+        st.switch_page("pages/5_Plan_Ustr.py")
     st.markdown('</div>', unsafe_allow_html=True)
