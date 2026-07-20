@@ -59,7 +59,7 @@ def safe_int(value, default=0):
     except ValueError:
         return default
 
-def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=True,
+def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=True, tolerance_m=10,
                        inc_bridge_objects=False, inc_is=False,
                        inc_dnprof=False, inc_pru=False, inc_anp=False, inc_zaz=False, inc_rshk=False):
     try:
@@ -164,7 +164,7 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
 
     df_defects = df_defects[df_defects.apply(keep_by_checkbox, axis=1)].copy()
 
-    # --- БЛОК АНАЛИЗА ПОВТОРОВ ИЗ БД ---
+    # --- БЛОК АНАЛИЗА ПОВТОРОВ ИЗ БД С УЧЕТОМ РЕГУЛЯТОРА ПОГРЕШНОСТИ ---
     df_defects['repeat_info'] = ""
     if use_history and HAS_DB_MODULE and not df_defects.empty:
         try:
@@ -187,7 +187,7 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
                     direction_code=str(dir_val).strip(),
                     path_num=str(path_val).strip(),
                     filename=getattr(uploaded_file, 'name', 'KVL_File.xlsx'),
-                    tolerance_m=10
+                    tolerance_m=tolerance_m  # Используем значение из ползунка!
                 )
                 processed_chunks.append(analyzed_group)
                 
@@ -463,7 +463,6 @@ with st.sidebar:
     if os.path.exists(DB_PATH):
         try:
             conn = sqlite3.connect(DB_PATH)
-            # Загружаем сохраненные проходы с подсчетом отступлений
             query = """
             SELECT 
                 r.run_date AS "Дата проезда",
@@ -489,7 +488,6 @@ with st.sidebar:
             
         st.markdown("---")
         
-        # Кнопка очистки БД с двойным подтверждением
         if "confirm_clear_db" not in st.session_state:
             st.session_state.confirm_clear_db = False
 
@@ -525,21 +523,31 @@ with st.sidebar:
 uploaded_file = st.file_uploader("Выберите исходный Excel-файл КВЛ-П", type=["xlsx", "xls"])
 
 st.markdown("### 📅 Настройки прохода вагона и базы истории повторов:")
-c_date, c_hist = st.columns([1, 2])
+c_date, c_hist, c_tol = st.columns([1.2, 1.5, 1.5])
 
 with c_date:
-    run_date = st.date_input("Дата прохода вагона-путеизмерителя", value=datetime.today())
+    run_date = st.date_input("Дата прохода вагона", value=datetime.today())
     run_date_str = run_date.strftime("%Y-%m-%d")
 
 with c_hist:
-    use_history = st.checkbox("Учитывать и накапливать историю повторов в базе данных (SQLite)", value=True)
+    use_history = st.checkbox("Накапливать историю повторов в БД (SQLite)", value=True)
     if not HAS_DB_MODULE and use_history:
-        st.info("💡 Модуль 'db_manager.py' не найден рядом с приложением. Добавьте его в корень проекта.")
+        st.info("💡 Модуль 'db_manager.py' не найден в корне проекта.")
+
+with c_tol:
+    # --- РЕГУЛЯТОР ВЕЛИЧИНЫ СОВПАДЕНИЯ МЕТРОВ ---
+    tolerance_m = st.slider(
+        "Окно совпадения повторов (± метров):",
+        min_value=1,
+        max_value=50,
+        value=10,
+        step=1,
+        help="Задаёт допустимое смещение координаты отступления между проездами. Если новое отступление попадает в эту дистанцию от старого, оно помечается как повтор."
+    )
 
 # --- УПРАВЛЕНИЕ ГАЛОЧКАМИ (КНОПКА «ВЫБРАТЬ ВСЕ») ---
 checkbox_keys = ["inc_bridge_objects", "inc_is", "inc_dnprof", "inc_pru", "inc_anp", "inc_zaz", "inc_rshk"]
 
-# Инициализация состояния галочек в session_state, если их еще нет
 for key in checkbox_keys:
     if key not in st.session_state:
         st.session_state[key] = False
@@ -580,6 +588,7 @@ if uploaded_file is not None:
                     uploaded_file, 
                     run_date_str=run_date_str,
                     use_history=use_history,
+                    tolerance_m=tolerance_m,
                     inc_bridge_objects=inc_bridge_objects,
                     inc_is=inc_is,
                     inc_dnprof=inc_dnprof,
