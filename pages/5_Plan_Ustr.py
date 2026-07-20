@@ -2,6 +2,7 @@ import pandas as pd
 import streamlit as st
 import io
 import os
+import sqlite3
 from datetime import datetime
 from openpyxl.styles import Alignment, Font, Border, Side
 from openpyxl.utils import get_column_letter
@@ -12,6 +13,10 @@ try:
     HAS_DB_MODULE = True
 except ImportError:
     HAS_DB_MODULE = False
+
+# Определение жесткого пути к БД в корне проекта
+BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DB_PATH = os.path.join(BASE_DIR, "track_history.db")
 
 def normalize_column_name(col):
     """Нормализует имя столбца или вкладки для защиты от ошибок раскладки (РУС/ENG) и пробелов"""
@@ -35,7 +40,7 @@ def find_column(df, target_name):
     return None
 
 def find_sheet_smart(excel_file, target_name):
-    """Умный поиск имени вкладки в файле Excel без привязки к регистру, пробелам и раскладке"""
+    """Умный поиск имени вкладки в файле Excel"""
     norm_target = normalize_column_name(target_name)
     for sheet in excel_file.sheet_names:
         if normalize_column_name(sheet) == norm_target:
@@ -43,7 +48,7 @@ def find_sheet_smart(excel_file, target_name):
     return None
 
 def safe_int(value, default=0):
-    """Безопасно преобразует значение в int, защищая от прочерков '-', nan и текста"""
+    """Безопасно преобразует значение в int"""
     if pd.isna(value):
         return default
     val_str = str(value).strip()
@@ -86,7 +91,6 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
     if not col_kodnapr or not col_km_assess:
         raise KeyError("В листе 'Оценка КМ' не найдены обязательные столбцы КОДНАПР или КМ.")
 
-    # Фильтрация по списку направлений ПЧ-22
     target_directions = [24701, 24602, 24603]
     df_assess_filtered = df_assessment[df_assessment[col_kodnapr].isin(target_directions)].copy()
     if df_assess_filtered.empty:
@@ -132,7 +136,6 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
         df_defects['FILTER_СТРЕЛКА'] = df_defects[col_str].apply(safe_int)
         df_defects = df_defects[df_defects['FILTER_СТРЕЛКА'] == 0]
 
-    # Маркировка типов неисправностей для фильтрации и штучного подсчета
     if col_defect:
         df_defects['TMP_DEF_UPPER'] = df_defects[col_defect].astype(str).str.strip().str.upper()
     else:
@@ -149,7 +152,6 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
         df_defects['IS_ANP_VAL'] | df_defects['IS_ZAZ_VAL'] | df_defects['IS_RSHK_VAL']
     )
 
-    # Фильтр по чекбоксам: оставляем только то, что пользователь ВКЛЮЧИЛ
     def keep_by_checkbox(row):
         if not row['IS_SPECIAL_PARAM']:
             return True 
@@ -162,17 +164,12 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
 
     df_defects = df_defects[df_defects.apply(keep_by_checkbox, axis=1)].copy()
 
-    # --- БЛОК АНАЛИЗА ПОВТОРОВ ИЗ БАЗЫ ДАННЫХ (БД) ---
+    # --- БЛОК АНАЛИЗА ПОВТОРОВ ИЗ БД ---
     df_defects['repeat_info'] = ""
     if use_history and HAS_DB_MODULE and not df_defects.empty:
         try:
-            db_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'track_history.db')
-            if not os.path.exists(os.path.dirname(db_path)):
-                db_path = 'track_history.db'
-                
-            db = TrackDatabase(db_path=db_path)
+            db = TrackDatabase(db_path=DB_PATH)
             
-            # Подготовка унифицированных названий полей для передачи в модуль БД
             df_db_input = df_defects.copy()
             df_db_input['km'] = df_db_input['MATCH_КМ']
             df_db_input['meter'] = df_db_input[col_meter].apply(safe_int) if col_meter else 0
@@ -181,14 +178,14 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
             df_db_input['amplitude'] = df_db_input[col_ampl].apply(safe_int) if col_ampl else 0
             df_db_input['length'] = df_db_input[col_len].apply(safe_int) if col_len else 0
             
-            # Обработка по каждому направлению и пути
             processed_chunks = []
-            for (dir_val, path_val), group in df_db_input.groupby([col_kodnapr if col_kodnapr in df_db_input else 'MATCH_ПУТЬ', 'MATCH_ПУТЬ']):
+            dir_col = col_kodnapr if col_kodnapr in df_db_input else 'MATCH_ПУТЬ'
+            for (dir_val, path_val), group in df_db_input.groupby([dir_col, 'MATCH_ПУТЬ']):
                 analyzed_group = db.process_and_save_run(
                     df_current=group,
                     run_date=run_date_str,
-                    direction_code=str(dir_val),
-                    path_num=str(path_val),
+                    direction_code=str(dir_val).strip(),
+                    path_num=str(path_val).strip(),
                     filename=getattr(uploaded_file, 'name', 'KVL_File.xlsx'),
                     tolerance_m=10
                 )
@@ -197,7 +194,7 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
             if processed_chunks:
                 df_defects = pd.concat(processed_chunks, axis=0)
         except Exception as db_err:
-            st.warning(f"⚠️ Предупреждение: не удалось выполнить сопоставление с базой повторов ({db_err})")
+            st.warning(f"⚠️ Ошибка при работе с базой данных повторов: {db_err}")
             df_defects['repeat_info'] = ""
 
     # --- ПРОВЕРКА ОГРАНИЧЕНИЙ ДЛЯ 2 СТЕПЕНИ (2к3ст) ---
@@ -219,7 +216,6 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
     df_defects['IS_3'] = (df_defects['INT_СТЕПЕНЬ'] == 3) & (~df_defects['IS_SPECIAL_PARAM'])
     df_defects['IS_4'] = (df_defects['INT_СТЕПЕНЬ'] == 4) & (~df_defects['IS_SPECIAL_PARAM'])
 
-    # --- ДОПОЛНИТЕЛЬНЫЕ ФИЛЬТРЫ ВЫБОРКИ ---
     if col_defect:
         if col_is and inc_is:
             df_defects['IS_PROSADKA_IS'] = (
@@ -290,8 +286,7 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
             length = str(safe_int(row[col_len])) if col_len else "0"
             def_score = str(safe_int(row[col_score_def])) if col_score_def else "0"
             
-            # Вклеивание информации о повторе (из БД)
-            rep_info = f" {row['repeat_info']}" if 'repeat_info' in row and pd.notna(row['repeat_info']) and row['repeat_info'] != '' else ""
+            rep_info = f" {row['repeat_info']}" if 'repeat_info' in row and pd.notna(row['repeat_info']) and str(row['repeat_info']).strip() != '' else ""
             
             tags = []
             if col_obk and pd.notna(row[col_obk]) and str(row[col_obk]).strip() not in ['0', '0.0', '', '-']: tags.append("обк")
@@ -343,7 +338,6 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
         
     result_df['ПЕРЕЧЕНЬ_ОТСТУПЛЕНИЙ'] = result_df['ПЕРЕЧЕНЬ_ОТСТУПЛЕНИЙ'].fillna("")
 
-    # Сохранена твоя структура выходного словаря с твоими именами полей
     output_data = {
         'Направление': result_df[col_kodnapr],
         'ПД': result_df[col_pd_assess] if col_pd_assess else "",
@@ -459,10 +453,75 @@ def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=Tru
     return processed_data
 
 # --- Веб-Интерфейс Streamlit ---
-st.set_page_config(page_title="ПЧ-22 Планирование", layout="wide")
-st.title("🚂 ПЧ-22 Планирование")
+st.set_page_config(page_title="ЧП-22 Планирование", layout="wide")
+st.title("🚂 ЧП-22 Планирование")
 st.subheader("Формирование плана устранения отступлений с учетом повторов")
 
+# --- БОКОВАЯ ПАНЕЛЬ: Управление Базой Данных Повторов ---
+with st.sidebar:
+    st.header("🗄️ База данных проходов")
+    if os.path.exists(DB_PATH):
+        try:
+            conn = sqlite3.connect(DB_PATH)
+            # Загружаем сохраненные проходы с подсчетом отступлений
+            query = """
+            SELECT 
+                r.run_date AS "Дата проезда",
+                r.direction_code AS "Код напр.",
+                r.path_num AS "Путь",
+                r.filename AS "Файл",
+                COUNT(d.id) AS "Отступлений"
+            FROM runs r
+            LEFT JOIN defects d ON r.id = d.run_id
+            GROUP BY r.id
+            ORDER BY r.run_date DESC
+            """
+            runs_df = pd.read_sql_query(query, conn)
+            conn.close()
+
+            if not runs_df.empty:
+                st.markdown("**Загруженные проходы в БД:**")
+                st.dataframe(runs_df, use_container_width=True, hide_index=True)
+            else:
+                st.info("База данных пуста (проходы не загружены).")
+        except Exception as db_read_err:
+            st.error(f"Ошибка чтения БД: {db_read_err}")
+            
+        st.markdown("---")
+        
+        # Кнопка очистки БД с двойным подтверждением
+        if "confirm_clear_db" not in st.session_state:
+            st.session_state.confirm_clear_db = False
+
+        if not st.session_state.confirm_clear_db:
+            if st.button("🗑️ Очистить базу данных", type="secondary", use_container_width=True):
+                st.session_state.confirm_clear_db = True
+                st.rerun()
+        else:
+            st.warning("⚠️ Вы уверены? Вся история проходов и повторов будет удалена!")
+            c_yes, c_no = st.columns(2)
+            with c_yes:
+                if st.button("Да, удалить", type="primary", use_container_width=True):
+                    try:
+                        conn = sqlite3.connect(DB_PATH)
+                        cursor = conn.cursor()
+                        cursor.execute("DELETE FROM defects;")
+                        cursor.execute("DELETE FROM runs;")
+                        conn.commit()
+                        conn.close()
+                        st.session_state.confirm_clear_db = False
+                        st.toast("✅ База данных успешно очищена!")
+                        st.rerun()
+                    except Exception as clear_err:
+                        st.error(f"Ошибка очистки: {clear_err}")
+            with c_no:
+                if st.button("Отмена", use_container_width=True):
+                    st.session_state.confirm_clear_db = False
+                    st.rerun()
+    else:
+        st.info("Файл БД еще не создан. Он появится при первой загрузке файла КВЛ-П.")
+
+# --- ОСНОВНАЯ ОБЛАСТЬ ИНТЕРФЕЙСА ---
 uploaded_file = st.file_uploader("Выберите исходный Excel-файл КВЛ-П", type=["xlsx", "xls"])
 
 st.markdown("### 📅 Настройки прохода вагона и базы истории повторов:")
@@ -475,24 +534,46 @@ with c_date:
 with c_hist:
     use_history = st.checkbox("Учитывать и накапливать историю повторов в базе данных (SQLite)", value=True)
     if not HAS_DB_MODULE and use_history:
-        st.info("💡 Модуль 'db_manager.py' не найден рядом с приложением. Чтобы включить повторы, положите файл 'db_manager.py' в корень проекта.")
+        st.info("💡 Модуль 'db_manager.py' не найден рядом с приложением. Добавьте его в корень проекта.")
 
-st.markdown("### 🛠️ Настройки включаемых в анализ параметров путеизмерителя (по умолчанию отключены):")
+# --- УПРАВЛЕНИЕ ГАЛОЧКАМИ (КНОПКА «ВЫБРАТЬ ВСЕ») ---
+checkbox_keys = ["inc_bridge_objects", "inc_is", "inc_dnprof", "inc_pru", "inc_anp", "inc_zaz", "inc_rshk"]
+
+# Инициализация состояния галочек в session_state, если их еще нет
+for key in checkbox_keys:
+    if key not in st.session_state:
+        st.session_state[key] = False
+
+st.markdown("### 🛠️ Настройки включаемых в анализ параметров путеизмерителя:")
+
+c_btn, c_space = st.columns([1, 3])
+with c_btn:
+    all_selected = all(st.session_state[k] for k in checkbox_keys)
+    btn_label = "❌ Снять все" if all_selected else "☑️ Выбрать все"
+    if st.button(btn_label, use_container_width=True):
+        new_state = not all_selected
+        for k in checkbox_keys:
+            st.session_state[k] = new_state
+        st.rerun()
+
 col1, col2 = st.columns(2)
 
 with col1:
-    inc_bridge_objects = st.checkbox("Включить выборку просадок > 20 мм на МОСТАХ или в Обкатке (МОСТ=1 / ОБК=1)", value=False)
-    inc_is = st.checkbox("Включить просадки на изолированных стыках (ИС)", value=False)
-    inc_dnprof = st.checkbox("Включить длинные профильные неровности (ДНПРОФ)", value=False)
-    inc_pru = st.checkbox("Включить отклонения от уровня в кривых (ПРУ)", value=False)
+    inc_bridge_objects = st.checkbox(
+        "Включить выборку просадок > 20 мм на МОСТАХ или в Обкатке (МОСТ=1 / ОБК=1)", 
+        key="inc_bridge_objects"
+    )
+    inc_is = st.checkbox("Включить просадки на изолированных стыках (ИС)", key="inc_is")
+    inc_dnprof = st.checkbox("Включить длинные профильные неровности (ДНПРОФ)", key="inc_dnprof")
+    inc_pru = st.checkbox("Включить отклонения от уровня в кривых (ПРУ)", key="inc_pru")
 
 with col2:
-    inc_anp = st.checkbox("Включить непогашенное ускорение (АНП)", value=False)
-    inc_zaz = st.checkbox("Включить стыковые зазоры (ЗАЗ)", value=False)
-    inc_rshk = st.checkbox("Включить разность ширины колеи (РШК)", value=False)
+    inc_anp = st.checkbox("Включить непогашенное ускорение (АНП)", key="inc_anp")
+    inc_zaz = st.checkbox("Включить стыковые зазоры (ЗАЗ)", key="inc_zaz")
+    inc_rshk = st.checkbox("Включить разность ширины колеи (РШК)", key="inc_rshk")
 
 if uploaded_file is not None:
-    if st.button("Сформировать План-График ПЧ-22", type="primary"):
+    if st.button("Сформировать План-График ЧП-22", type="primary"):
         with st.spinner("⏳ Выполняется анализ и формирование печатных форм для А3..."):
             try:
                 excel_data = process_track_data(
@@ -509,7 +590,7 @@ if uploaded_file is not None:
                 )
                 
                 current_time = datetime.now().strftime("%d-%m-%Y_%H-%M")
-                file_title = f"PCH22_Plan_Grafik_{current_time}.xlsx"
+                file_title = f"CHP22_Plan_Grafik_{current_time}.xlsx"
                 
                 st.success("✅ План-График успешно сформирован!")
                 
