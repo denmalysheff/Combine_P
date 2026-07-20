@@ -2,6 +2,58 @@ import streamlit as st
 
 # Настройка страницы
 st.set_page_config(page_title="Аналитический Хаб", layout="wide", initial_sidebar_state="collapsed")
+st.markdown("""
+    <style>
+    /* Основной фон приложения и сайдбара */
+    .stApp {
+        background-color: #0b191d; /* Тёмная глубина мурены */
+        color: #e0f2f1;
+    }
+    
+    /* Боковая панель (Sidebar) */
+    [data-testid="stSidebar"] {
+        background-color: #061013;
+        border-right: 1px solid #1b4d54;
+    }
+    
+    /* Главные заголовки */
+    h1, h2, h3 {
+        color: #4db6ac !important;
+        font-family: 'Segoe UI', Roboto, sans-serif;
+    }
+    
+    /* Кнопки (Primary и обычные) */
+    div.stButton > button {
+        background-color: #004d40;
+        color: #ffffff;
+        border: 1px solid #00796b;
+        border-radius: 8px;
+        transition: all 0.3s ease;
+    }
+    
+    div.stButton > button:hover {
+        background-color: #00796b;
+        border-color: #4db6ac;
+        color: #ffffff;
+        box-shadow: 0 4px 12px rgba(77, 182, 172, 0.2);
+    }
+
+    /* Карточки/контейнеры информационных блоков */
+    [data-testid="stMetricValue"], div[data-baseweb="card"] {
+        background-color: #12282d;
+        border-radius: 10px;
+        padding: 10px;
+        border: 1px solid #1b4d54;
+    }
+    
+    /* Поля ввода и загрузки файлов */
+    div[data-baseweb="select"] > div, div[data-baseweb="input"] > div {
+        background-color: #12282d !important;
+        color: #e0f2f1 !important;
+        border-color: #1b4d54 !important;
+    }
+    </style>
+""", unsafe_allow_html=True)
 
 # Кастомный CSS для красоты карточек (опционально)
 st.markdown("""
