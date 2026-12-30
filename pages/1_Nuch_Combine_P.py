@@ -5,12 +5,21 @@ import io
 import re
 import unicodedata
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 
 import pandas as pd
 
 # --- КОНФИГУРАЦИЯ ---
 URL_STRUCT = "https://raw.githubusercontent.com/denmalysheff/Nuch/main/adm_struktur.xlsx"
 MAIN_CODES = {24701, 24602, 24603}
+
+# Общий набор колонок и соответствие оценок вкладкам. Экран и Excel
+# используют один и тот же словарь таблиц — без повторной фильтрации.
+SCORE_SHEETS = {5: "Отличные", 4: "Хорошие", 3: "Удовл", 2: "Неуд"}
+SCORE_COLUMNS = ("КОДНАПР", "ПУТЬ", "ПД", "КМ", "ОЦЕНКА", "ПРИЧИНА")
+RESULT_NUMERIC_COLUMNS = (
+    "Nуч", "Проверено (км)", "План (км)", "Полнота %", "Отл", "Хор", "Удов", "Неуд",
+)
 
 # Названия и заголовки Excel могут содержать пробелы, смешение кириллицы и
 # латиницы, неразрывные пробелы, точки, дефисы и скрытые символы.
@@ -176,6 +185,14 @@ def calculate_metrics(group_name, group_data, level, plan_km=0):
         "Отл": round(km_5, 3), "Хор": round(km_4, 3), "Удов": round(km_3, 3), "Неуд": round(km_2, 3)
     }
 
+def results_for_screen(df):
+    """Округляет только копию итоговой таблицы для экрана до десятых."""
+    screen = df.copy()
+    cols = [col for col in RESULT_NUMERIC_COLUMNS if col in screen.columns]
+    screen[cols] = screen[cols].round(1)
+    return screen
+
+
 def style_results(df):
     def apply_row_style(row):
         if row['Уровень'] == 'Дистанция':
@@ -188,7 +205,8 @@ def style_results(df):
 
     return df.style.apply(apply_row_style, axis=1)\
         .background_gradient(subset=['Nуч'], cmap='RdYlGn', vmin=3, vmax=5)\
-        .background_gradient(subset=['Полнота %'], cmap='YlOrRd', vmin=80, vmax=100)
+        .background_gradient(subset=['Полнота %'], cmap='YlOrRd', vmin=80, vmax=100)\
+        .format({col: '{:.1f}' for col in RESULT_NUMERIC_COLUMNS if col in df.columns}, na_rep='—')
 
 def build_results(df_eval, df_struct):
     """Исходные формулы Nуч и состав подразделений оставлены без изменений."""
@@ -220,30 +238,65 @@ def build_results(df_eval, df_struct):
     return results_df
 
 
-def create_report_excel(df_eval, results_df):
+def build_score_tables(df_eval):
+    """Один раз формирует 4 таблицы по оценкам в том же порядке, что исходный Excel.
+
+    Все исходные строки сохраняются, включая один КМ на разных путях или разном
+    направлении. Индекс pandas не является километром; сбрасываем его и в UI
+    не показываем. Ни сортировка, ни округление координат не выполняются.
+    """
+    columns = [col for col in SCORE_COLUMNS if col in df_eval.columns]
+    scores = pd.to_numeric(df_eval["ОЦЕНКА"], errors="coerce")
+    return {score: df_eval.loc[scores == score, columns].reset_index(drop=True).copy()
+            for score in SCORE_SHEETS}
+
+
+def display_cell(value):
+    """Отображает координату/идентификатор как текст, не меняя исходное значение.
+
+    2329.0 -> 2329, но 2329.25 -> 2329.25; буквенные пути и исходные строки
+    (например, 2А или 001) сохраняются. Так Streamlit не добавляет формат
+    тысяч, хвост .0 и не путает номер КМ с индексом строки.
+    """
+    if pd.isna(value):
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        number = Decimal(str(value))
+        if number.is_finite() and number == number.to_integral_value():
+            return str(int(number))
+    except (InvalidOperation, ValueError, TypeError):
+        pass
+    return str(value)
+
+
+def score_table_for_screen(table):
+    """Приводит отображаемую копию к строковому типу, избегая автоформата чисел.
+
+    Excel получает исходную таблицу, а не эту копию, поэтому ее типы, точность,
+    причины и километры в файле остаются неизменными.
+    """
+    return table.apply(lambda col: col.map(display_cell).astype("string"))
+
+
+def create_report_excel(df_eval, results_df, score_tables=None):
     """Создает прежний Excel-отчет с итогами и списками оценок 5/4/3/2."""
-    actual_km_col = "КМ"
+    if score_tables is None:
+        score_tables = build_score_tables(df_eval)
+    cols_to_extract = list(SCORE_COLUMNS)
     buffer = io.BytesIO()
     with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
         results_df.to_excel(writer, sheet_name='Итоги_Nуч', index=False)
-        
-        # Список колонок для вкладок (с учетом найденного КМ)
-        cols_to_extract = ["КОДНАПР", "ПУТЬ", "ПД", actual_km_col, "ОЦЕНКА", "ПРИЧИНА"]
-        
-        for score, s_name in {5: "Отличные", 4: "Хорошие", 3: "Удовл", 2: "Неуд"}.items():
-            subset = df_eval[df_eval["ОЦЕНКА"] == score]
-            # Берем только существующие в данных колонки из нашего списка
-            final_cols = [c for c in cols_to_extract if c in subset.columns]
-            subset[final_cols].to_excel(writer, sheet_name=s_name, index=False)
-        
-        # Форматирование по центру
+        for score, sheet_name in SCORE_SHEETS.items():
+            score_tables[score].to_excel(writer, sheet_name=sheet_name, index=False)
+
+        # Прежнее форматирование Excel — центрирование ячеек.
         from openpyxl.styles import Alignment
-        for sheetname in writer.sheets:
-            ws = writer.sheets[sheetname]
+        for ws in writer.sheets.values():
             for row in ws.iter_rows():
                 for cell in row:
                     cell.alignment = Alignment(horizontal='center', vertical='center')
-
     return buffer.getvalue(), cols_to_extract
 
 
@@ -284,7 +337,9 @@ def main():
             # --- ПОДГОТОВКА EXCEL ---
             st.markdown("### 📝 Шаг 2: Анализ и экспорт")
             
-            report_data, cols_to_extract = create_report_excel(df_eval, results_df)
+            # Один набор строк для всех вкладок, а также соответствующих листов Excel.
+            score_tables = build_score_tables(df_eval)
+            report_data, _ = create_report_excel(df_eval, results_df, score_tables=score_tables)
 
             st.download_button(
                 label="💾 Скачать итоговый отчет Excel",
@@ -297,14 +352,23 @@ def main():
             tabs = st.tabs(["📊 Итоги Nуч", "✅ Отличные", "⭐ Хорошие", "⚠️ Удовл.", "🚨 Неуд"])
             
             with tabs[0]:
-                st.dataframe(style_results(results_df), use_container_width=True, height=550)
+                # Только экранный формат. В Excel сохраняем прежнюю точность
+                # Nуч, проверенной длины и других расчетных показателей.
+                numeric_config = {
+                    col: st.column_config.NumberColumn(format="%.1f")
+                    for col in RESULT_NUMERIC_COLUMNS if col in results_df.columns
+                }
+                st.dataframe(style_results(results_for_screen(results_df)), use_container_width=True,
+                             height=550, hide_index=True, column_config=numeric_config)
 
             for i, score in enumerate([5, 4, 3, 2]):
                 with tabs[i+1]:
-                    subset = df_eval[df_eval["ОЦЕНКА"] == score]
-                    cols_to_show = [c for c in cols_to_extract if c in subset.columns]
+                    # На экране точно те же записи и столбцы, что на листе Excel.
+                    subset = score_tables[score]
                     if not subset.empty:
-                        st.dataframe(subset[cols_to_show], use_container_width=True)
+                        st.caption(f"Записей: {len(subset)}")
+                        shown = score_table_for_screen(subset)
+                        st.dataframe(shown, use_container_width=True, hide_index=True)
                     else:
                         st.info(f"Километров с оценкой {score} не обнаружено.")
 
