@@ -43,18 +43,28 @@ KEYS = ['MATCH_НАПР', 'MATCH_ПУТЬ', 'MATCH_КМ']
 COUNT_COLS = ['2 ст', '2к3ст', '3 ст', '4 ст']
 GRAPH_COUNT = 20
 
-# Уточнённые границы для направления 24701, путь 1. Ключ состоит из трёх
+# Уточнённые границы для направления 24701, пути 1 и 2. Ключ состоит из трёх
 # координат, чтобы не менять принадлежность одноимённых километров других путей.
 FIXED_PD_BY_KEY = {
     (24701, '1', 68): 2,
     (24701, '1', 69): 3,
     (24701, '1', 175): 12,
     (24701, '1', 176): 13,
+    (24701, '2', 168): 5,
 }
 
 
 class AssessmentDuplicateWarning(UserWarning):
     """Несколько исходных оценок одного километра в одном ПД."""
+
+
+class AssessmentConflictError(ValueError):
+    """Все неподтверждённые привязки километров к ПД за одну проверку."""
+
+    def __init__(self, conflicts):
+        self.conflicts = list(conflicts)
+        super().__init__(f'Найдено конфликтных километров: {len(self.conflicts)}. '
+                         'Необходимо уточнить привязку к ПД.')
 
 # Только эти типы являются основными и участвуют в четырёх счётчиках.
 MAIN_PARAMS = {'П', 'Р', 'ПР.Л', 'ПР.П', 'РСТ', 'УШ', 'ОШК', 'У', 'СУЖ', 'Р.НР'}
@@ -210,7 +220,7 @@ def prepare_assessment(raw, cols):
     a.loc[(a[KEYS[2]] == 68) & (a.PD_REPORT == 3), 'PD_REPORT'] = 2
 
     # Согласованные правила для целых километров направления 24701, пути 1
-    # (68/69 и 175/176) имеют приоритет. Исправляем все оценки этих километров,
+    # (68/69 и 175/176), пути 2 (168) имеют приоритет. Исправляем все оценки этих километров,
     # даже если исходный ПД указан неверно; баллы и оценки не меняем.
     for (direction, path, km), target_pd in FIXED_PD_BY_KEY.items():
         mask = ((a[KEYS[0]] == direction) & (a[KEYS[1]] == path) & (a[KEYS[2]] == km))
@@ -232,8 +242,8 @@ def assign_assessment_rows(assessment, defects):
     """
     index = {}
     duplicate_groups = []
+    conflicts = []
     for key, group in assessment.groupby(KEYS, sort=False):
-        entries = list(zip(group.PD_REPORT, group.ASSESS_ROW))
         pds = set(group.PD_REPORT)
         # Разрешаем однозначный ПД, в т.ч. две оценки после корректировки 68/69 км.
         # Для разных ПД разрешены только известные конфликтные километры.
@@ -243,7 +253,20 @@ def assign_assessment_rows(assessment, defects):
             elif key == (24603, '1', 2350) and pds == {13, 14}:
                 pass
             else:
-                raise ValueError(f'Неоднозначная оценка КМ {key}, ПД {entries}. Требуется уточнение.')
+                # Не останавливаемся на первой ошибке. Собираем все группы
+                # за один проход по листу; строки указываем в нумерации Excel.
+                pd_rows = []
+                for pd_num, sub in group.groupby('PD_REPORT', sort=True):
+                    excel_rows = ', '.join(str(int(r) + 2) for r in sub.ASSESS_ROW)
+                    pd_rows.append(f'ПД {pd_num}: строки {excel_rows}')
+                conflicts.append({
+                    'Направление': key[0],
+                    'Путь': key[1],
+                    'Км': key[2],
+                    'ПД в исходных оценках': ', '.join(str(p) for p in sorted(pds)),
+                    'Строки листа ОценкаКМ': '; '.join(pd_rows),
+                })
+                continue
 
         # На один ПД сохраняется ровно один идентификатор строки для счётчиков.
         # Приоритет: строка, изначально относившаяся к правильному ПД. Если таких
@@ -262,6 +285,12 @@ def assign_assessment_rows(assessment, defects):
                     f'строки {excel_rows}; отступления только в строке {int(row_id) + 2}'
                 )
         index[key] = by_pd
+
+    # При наличии хотя бы одной неоднозначной привязки не формируем неполный
+    # план и не записываем данные в SQLite. Интерфейс покажет сразу весь список.
+    if conflicts:
+        conflicts.sort(key=lambda c: (c['Направление'], c['Путь'], c['Км']))
+        raise AssessmentConflictError(conflicts)
 
     assigned = []
     pd_values = []
@@ -781,6 +810,17 @@ def main():
                         file_name=file_title,
                         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                     )
+                except AssessmentConflictError as e:
+                    st.error(str(e))
+                    # Один список вместо последовательного показа первой ошибки.
+                    st.dataframe(pd.DataFrame(e.conflicts), use_container_width=True, hide_index=True)
+                    # Вывод в копируемом виде: удобно отправить список для согласования.
+                    conflict_lines = [
+                        f"{item['Направление']} / путь {item['Путь']} / км {item['Км']} / ПД {item['ПД в исходных оценках']}"
+                        for item in e.conflicts
+                    ]
+                    st.code("\n".join(conflict_lines), language="text")
+                    st.info("План не сформирован. Уточните весь список, чтобы исключить потерю или двойной учёт отступлений.")
                 except Exception as e:
                     st.error(f"❌ Ошибка при обработке данных: {str(e)}")
 
