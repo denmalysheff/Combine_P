@@ -10,6 +10,7 @@ import os
 import re
 import sqlite3
 import sys
+import warnings
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -41,6 +42,14 @@ TARGET_DIRECTIONS = {24701, 24602, 24603}
 KEYS = ['MATCH_НАПР', 'MATCH_ПУТЬ', 'MATCH_КМ']
 COUNT_COLS = ['2 ст', '2к3ст', '3 ст', '4 ст']
 GRAPH_COUNT = 20
+
+# Уточнённые границы для направления 24701, путь 1. Ключ состоит из трёх
+# координат, чтобы не менять принадлежность одноимённых километров других путей.
+FIXED_PD_BY_KEY = {(24701, '1', 68): 2, (24701, '1', 69): 3}
+
+
+class AssessmentDuplicateWarning(UserWarning):
+    """Несколько исходных оценок одного километра в одном ПД."""
 
 # Только эти типы являются основными и участвуют в четырёх счётчиках.
 MAIN_PARAMS = {'П', 'Р', 'ПР.Л', 'ПР.П', 'РСТ', 'УШ', 'ОШК', 'У', 'СУЖ', 'Р.НР'}
@@ -186,12 +195,20 @@ def prepare_assessment(raw, cols):
     a = normalize_keys(raw, cols['direction'], cols['path'], cols['km'], 'ОценкаКМ')
     if a.empty:
         raise ValueError('В «ОценкаКМ» нет записей направлений 24701, 24602, 24603.')
-    a['PD_REPORT'] = checked_series(a[cols['pd']], normalize_pd, 'ОценкаКМ: ПД')
+    # Исходный ПД сохраняем отдельно: если после корректировки получилось
+    # несколько оценок в одном ПД, предпочтём строку, уже относившуюся к нему.
+    a['PD_ORIGINAL'] = checked_series(a[cols['pd']], normalize_pd, 'ОценкаКМ: ПД')
+    a['PD_REPORT'] = a['PD_ORIGINAL'].copy()
 
-    # Будущие точечные исправления. Применяются только к указанному ошибочному ПД;
-    # направление и путь для этих двух километров пока не подтверждены.
+    # Ранее согласованные точечные исправления для ошибочных исходных ПД.
     a.loc[(a[KEYS[2]] == 176) & (a.PD_REPORT == 12), 'PD_REPORT'] = 13
     a.loc[(a[KEYS[2]] == 68) & (a.PD_REPORT == 3), 'PD_REPORT'] = 2
+
+    # Новое правило имеет приоритет: весь 68 км принадлежит ПД 2, весь 69 км —
+    # ПД 3. Применяем к обеим оценкам, даже если исходный ПД указан неверно.
+    for (direction, path, km), target_pd in FIXED_PD_BY_KEY.items():
+        mask = ((a[KEYS[0]] == direction) & (a[KEYS[1]] == path) & (a[KEYS[2]] == km))
+        a.loc[mask, 'PD_REPORT'] = target_pd
 
     # Внутренний уникальный идентификатор строки нужен, поскольку тройка ключей
     # может встречаться дважды при разделе километра между ПД.
@@ -200,47 +217,78 @@ def prepare_assessment(raw, cols):
 
 
 def assign_assessment_rows(assessment, defects):
-    """Привязывает каждую строку отступления ровно к одной записи оценки.
+    """Привязывает каждое отступление ровно к одной строке оценки.
 
-    Не внедряем справочник границ ПД: только два согласованных исключения.
-    Неизвестный конфликт или отсутствующая оценка — явная ошибка вместо
-    молчаливого дублирования/пропуска. Это проверка ключей, а не новый справочник.
+    Несколько записей оценки одного километра в одном ПД не означают, что
+    отступления нужно считать несколько раз. Сохраняем исходные оценки и баллы,
+    но назначаем одну строку для всех отступлений этого ПД на данном километре.
+    Если ПД различаются, применяем только согласованные правила распределения.
     """
     index = {}
+    duplicate_groups = []
     for key, group in assessment.groupby(KEYS, sort=False):
         entries = list(zip(group.PD_REPORT, group.ASSESS_ROW))
-        if len(entries) > 1:
-            pds = {p for p, _ in entries}
-            if key == (24602, '2', 2229) and pds == {10, 11} and len(entries) == 2:
+        pds = set(group.PD_REPORT)
+        # Разрешаем однозначный ПД, в т.ч. две оценки после корректировки 68/69 км.
+        # Для разных ПД разрешены только известные конфликтные километры.
+        if len(pds) > 1:
+            if key == (24602, '2', 2229) and pds == {10, 11}:
                 pass
-            elif key == (24603, '1', 2350) and pds == {13, 14} and len(entries) == 2:
+            elif key == (24603, '1', 2350) and pds == {13, 14}:
                 pass
             else:
                 raise ValueError(f'Неоднозначная оценка КМ {key}, ПД {entries}. Требуется уточнение.')
-        index[key] = entries
+
+        # На один ПД сохраняется ровно один идентификатор строки для счётчиков.
+        # Приоритет: строка, изначально относившаяся к правильному ПД. Если таких
+        # несколько или все строки исправлены, берём первую по порядку в Excel.
+        # Остальные записи оценки (оценка, балл, скорости) не удаляются.
+        by_pd = {}
+        for pd_num, same_pd in group.groupby('PD_REPORT', sort=False):
+            original = same_pd[same_pd.PD_ORIGINAL == pd_num]
+            candidates = original if not original.empty else same_pd
+            row_id = candidates.iloc[0].ASSESS_ROW
+            by_pd[pd_num] = row_id
+            if len(same_pd) > 1:
+                excel_rows = ', '.join(str(int(n) + 2) for n in same_pd.ASSESS_ROW)
+                duplicate_groups.append(
+                    f'напр. {key[0]}, путь {key[1]}, км {key[2]}, ПД {pd_num}: '
+                    f'строки {excel_rows}; отступления только в строке {int(row_id) + 2}'
+                )
+        index[key] = by_pd
 
     assigned = []
     pd_values = []
     for direction, path, km, meter in defects[KEYS + ['METER']].itertuples(index=False, name=None):
         key = (direction, path, km)
-        entries = index.get(key, [])
-        if not entries:
+        by_pd = index.get(key, {})
+        if not by_pd:
             raise ValueError(f'Нет строки оценки КМ для отступления {key}, метр {meter}.')
-        # Для известных конфликтов идентификатор ПД определяет правило, а не порядок строк.
-        if key == (24602, '2', 2229):
+
+        # Для известных конфликтов ПД определяется правилом, а не порядком строк.
+        if key in FIXED_PD_BY_KEY:
+            target_pd = FIXED_PD_BY_KEY[key]
+        elif key == (24602, '2', 2229):
             target_pd = 10
         elif key == (24603, '1', 2350):
             if meter < 1:
                 raise ValueError(f'На км 2350 метраж {meter} вне согласованных границ ПД.')
             target_pd = 13 if meter <= 500 else 14
         else:
-            target_pd = entries[0][0]
-        matched = [(pd_num, row_id) for pd_num, row_id in entries if pd_num == target_pd]
-        if len(matched) != 1:
-            raise ValueError(f'Для {key}, метр {meter}, нужна одна строка оценки ПД {target_pd}.')
-        pd_num, row_id = matched[0]
-        assigned.append(row_id)
-        pd_values.append(pd_num)
+            # Неизвестные группы с несколькими разными ПД уже отклонены выше.
+            target_pd = next(iter(by_pd))
+        if target_pd not in by_pd:
+            raise ValueError(f'Для {key}, метр {meter}, отсутствует строка оценки ПД {target_pd}.')
+        assigned.append(by_pd[target_pd])
+        pd_values.append(target_pd)
+
+    if duplicate_groups:
+        warnings.warn(
+            'Несколько оценок одного километра в одном ПД. Исходные оценки сохранены, '
+            'список и счётчики отступлений назначены только одной строке: '
+            + '; '.join(duplicate_groups),
+            AssessmentDuplicateWarning, stacklevel=2,
+        )
     result = defects.copy()
     result['ASSESS_ROW'] = assigned
     result['PD_REPORT'] = pd_values
@@ -697,19 +745,24 @@ def main():
         if st.button("Сформировать План-График ЧП-22", type="primary"):
             with st.spinner("⏳ Выполняется анализ и формирование форм для печати..."):
                 try:
-                    excel_data = process_track_data(
-                        uploaded_file, 
-                        run_date_str=run_date_str,
-                        use_history=use_history,
-                        tolerance_m=tolerance_m,
-                        inc_bridge_objects=inc_bridge_objects,
-                        inc_is=inc_is,
-                        inc_dnprof=inc_dnprof,
-                        inc_pru=inc_pru,
-                        inc_anp=inc_anp,
-                        inc_zaz=inc_zaz,
-                        inc_rshk=inc_rshk
-                    )
+                    with warnings.catch_warnings(record=True) as caught:
+                        warnings.simplefilter('always', AssessmentDuplicateWarning)
+                        excel_data = process_track_data(
+                            uploaded_file, 
+                            run_date_str=run_date_str,
+                            use_history=use_history,
+                            tolerance_m=tolerance_m,
+                            inc_bridge_objects=inc_bridge_objects,
+                            inc_is=inc_is,
+                            inc_dnprof=inc_dnprof,
+                            inc_pru=inc_pru,
+                            inc_anp=inc_anp,
+                            inc_zaz=inc_zaz,
+                            inc_rshk=inc_rshk
+                        )
+                    for notice in caught:
+                        if issubclass(notice.category, AssessmentDuplicateWarning):
+                            st.warning(str(notice.message))
                 
                     current_time = datetime.now().strftime("%d-%m-%Y_%H-%M")
                     file_title = f"CHP22_Plan_Grafik_{current_time}.xlsx"
