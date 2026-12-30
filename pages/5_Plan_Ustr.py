@@ -1,613 +1,730 @@
-import pandas as pd
-import streamlit as st
+# -*- coding: utf-8 -*-
+"""ЧП-22 Планирование — формирование плана по данным вагона КВЛ-П.
+
+Основной файл приложения Streamlit. Для работы истории нужен db_manager.py.
+Расчётная часть отделена от интерфейса: её можно проверять без запуска веб-сервера.
+"""
+
 import io
 import os
+import re
 import sqlite3
+import sys
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+
+import pandas as pd
 from openpyxl.styles import Alignment, Font, Border, Side
 from openpyxl.utils import get_column_letter
+from openpyxl.worksheet.page import PageMargins
+from openpyxl.worksheet.properties import PageSetupProperties
 
-# Импорт автономного модуля БД для работы с историей повторов
+# Модуль БД может лежать и рядом с файлом, и в корне проекта (если файл находится в pages).
+SCRIPT_DIR = Path(__file__).resolve().parent
+if not (SCRIPT_DIR / 'db_manager.py').is_file() and (SCRIPT_DIR.parent / 'db_manager.py').is_file():
+    sys.path.insert(0, str(SCRIPT_DIR.parent))
 try:
+    import db_manager
     from db_manager import TrackDatabase
     HAS_DB_MODULE = True
+    BASE_DIR = Path(db_manager.__file__).resolve().parent
 except ImportError:
     HAS_DB_MODULE = False
+    BASE_DIR = SCRIPT_DIR
 
-# Определение жесткого пути к БД в корне проекта
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DB_PATH = os.path.join(BASE_DIR, "track_history.db")
+# Единый путь для чтения, накопления истории и очистки. Можно указать существующую БД
+# переменной окружения CHP22_DB_PATH, не меняя код.
+DB_PATH = str(Path(os.environ.get('CHP22_DB_PATH', BASE_DIR / 'track_history.db')).expanduser().resolve())
+
+TARGET_DIRECTIONS = {24701, 24602, 24603}
+KEYS = ['MATCH_НАПР', 'MATCH_ПУТЬ', 'MATCH_КМ']
+COUNT_COLS = ['2 ст', '2к3ст', '3 ст', '4 ст']
+GRAPH_COUNT = 20
+
+# Только эти типы являются основными и участвуют в четырёх счётчиках.
+MAIN_PARAMS = {'П', 'Р', 'ПР.Л', 'ПР.П', 'РСТ', 'УШ', 'ОШК', 'У', 'СУЖ', 'Р.НР'}
+EXTRA_PARAMS = {'ЗАЗ.П', 'ЗАЗ.Л', 'ЗАЗ', 'ДНПРОФ', 'РШК', 'КРИВАЯ', 'ПРУ', 'АНП'}
+# Часто встречающиеся варианты записи, отличающиеся лишь точками/пробелами.
+PARAM_ALIASES = {'П.': 'П', 'ПР Л': 'ПР.Л', 'ПР П': 'ПР.П', 'УШ.': 'УШ'}
+
 
 def normalize_column_name(col):
-    """Нормализует имя столбца или вкладки для защиты от ошибок раскладки (РУС/ENG) и пробелов"""
+    """Нормализация заголовков и листов с учётом русской/английской раскладки."""
     if not isinstance(col, str):
         return col
-    col = col.strip().upper().replace(" ", "").replace("_", "")
-    replacements = {
-        'K': 'К', 'M': 'М', 'P': 'Р', 'A': 'А', 'C': 'С', 
-        'O': 'О', 'T': 'Т', 'B': 'В', 'E': 'Е', 'H': 'Н', 'X': 'Х'
-    }
-    for eng, rus in replacements.items():
-        col = col.replace(eng, rus)
-    return col
+    col = re.sub(r'[\s_]+', '', col.strip().upper())
+    return col.translate(str.maketrans('KMPACOTBEHX', 'КМРАСОТВЕНХ'))
+
 
 def find_column(df, target_name):
-    """Ищет столбец в листе Excel по его нормализованному имени"""
+    """Ищет реальный заголовок, не подменяя недостающий столбец другим полем."""
     norm_target = normalize_column_name(target_name)
-    for col in df.columns:
-        if normalize_column_name(col) == norm_target:
-            return col
-    return None
+    matches = [col for col in df.columns if normalize_column_name(col) == norm_target]
+    if len(matches) > 1:
+        raise ValueError(f'Неоднозначный столбец {target_name}: {matches}')
+    return matches[0] if matches else None
+
 
 def find_sheet_smart(excel_file, target_name):
-    """Умный поиск имени вкладки в файле Excel"""
-    norm_target = normalize_column_name(target_name)
-    for sheet in excel_file.sheet_names:
-        if normalize_column_name(sheet) == norm_target:
-            return sheet
+    """Поиск листа без зависимости от пробелов и регистра."""
+    matches = [s for s in excel_file.sheet_names
+               if normalize_column_name(s) == normalize_column_name(target_name)]
+    if len(matches) > 1:
+        raise ValueError(f'Найдено несколько листов {target_name}: {matches}')
+    return matches[0] if matches else None
+
+
+def get_col(df, sheet, *names, required=True):
+    """Проверяет обязательные поля до начала расчёта, допускает известные псевдонимы."""
+    for name in names:
+        found = find_column(df, name)
+        if found is not None:
+            return found
+    if required:
+        raise ValueError(f'Лист «{sheet}»: отсутствует столбец {" / ".join(names)}.')
     return None
 
-def safe_int(value, default=0):
-    """Безопасно преобразует значение в int"""
-    if pd.isna(value):
-        return default
-    val_str = str(value).strip()
-    if val_str in ['-', '', 'nan', 'None', '.0']:
-        return default
+
+def is_missing(value):
+    return pd.isna(value) or str(value).strip().upper() in {'', '-', 'NAN', 'NONE'}
+
+
+def exact_int(value, field):
+    """Проверяет целочисленную координату: 125.0 допустимо, 125.9 — ошибка.
+
+    В КВЛ-П метр может превышать 1000 (например, 1072); не переносим его в
+    следующий километр. Координата из файла сохраняется в исходной системе.
+    """
+    if is_missing(value) or isinstance(value, bool):
+        raise ValueError(f'{field}: отсутствует целое число ({value!r}).')
     try:
-        return int(float(val_str))
+        number = Decimal(str(value).strip().replace(',', '.'))
+        if not number.is_finite() or number != number.to_integral_value():
+            raise ValueError(f'{field}: ожидается целое число, получено {value!r}. Усечение запрещено.')
+        return int(number)
+    except InvalidOperation as exc:
+        raise ValueError(f'{field}: неверное целое число {value!r}.') from exc
+
+
+def normalize_path(value, field):
+    """Номер пути — идентификатор. Не превращаем 2А в ноль и не смешиваем с 2."""
+    try:
+        result = exact_int(value, field)
+        if result < 0:
+            raise ValueError(f'{field}: отрицательный номер пути.')
+        return str(result)
     except ValueError:
-        return default
+        val = str(value).strip().upper()
+        if re.fullmatch(r'\d+[А-ЯЁA-Z]+', val):
+            return val
+        raise
 
-def process_track_data(uploaded_file, run_date_str="2026-01-01", use_history=True, tolerance_m=10,
-                       inc_bridge_objects=False, inc_is=False,
-                       inc_dnprof=False, inc_pru=False, inc_anp=False, inc_zaz=False, inc_rshk=False):
+
+def normalize_pd(value, field):
+    """Убирает префикс ПД, сохраняя исходный номер подразделения."""
+    val = re.sub(r'^ПД[\s-]*', '', str(value).strip().upper())
+    result = exact_int(val, field)
+    if result <= 0:
+        raise ValueError(f'{field}: номер ПД должен быть положительным.')
+    return result
+
+
+def checked_series(series, function, label):
+    """Указывает номер строки Excel при неверных координатах/числовых полях."""
+    result = []
+    for idx, value in series.items():
+        result.append(function(value, f'{label}, строка Excel {idx + 2}'))
+    return pd.Series(result, index=series.index, dtype='object')
+
+
+def number_or_none(value):
+    """Числовые атрибуты: пустое поле не смешиваем с нулём."""
+    if is_missing(value):
+        return None
     try:
-        xl = pd.ExcelFile(uploaded_file)
-        
-        sheet_assessment_name = find_sheet_smart(xl, 'ОЦЕНКАКМ')
-        sheet_defects_name = find_sheet_smart(xl, 'ОТСТУПЛЕНИЯ')
-        
-        if not sheet_assessment_name:
-            raise ValueError("В исходном файле не найдена вкладка 'Оценка КМ'.")
-        if not sheet_defects_name:
-            raise ValueError("В исходном файле не найдена вкладка 'Отступления'.")
-            
-        df_assessment = xl.parse(sheet_assessment_name)
-        df_defects = xl.parse(sheet_defects_name)
-    except Exception as e:
-        raise ValueError(f"Ошибка при чтении файла Excel: {e}")
+        d = Decimal(str(value).strip().replace(',', '.'))
+    except InvalidOperation as exc:
+        raise ValueError(f'Некорректное числовое значение {value!r}.') from exc
+    if not d.is_finite():
+        raise ValueError(f'Некорректное числовое значение {value!r}.')
+    return int(d) if d == d.to_integral_value() else float(d)
 
-    # --- Сбор и нормализация столбцов 'Оценка КМ' ---
-    col_kodnapr = find_column(df_assessment, 'КОДНАПР')
-    col_path_assess = find_column(df_assessment, 'ПУТЬ')
-    col_km_assess = find_column(df_assessment, 'КМ')
-    col_pd_assess = find_column(df_assessment, 'ПД')
-    col_rating = find_column(df_assessment, 'ОЦЕНКА')
-    col_score_assess = find_column(df_assessment, 'БАЛЛ')
-    col_lim_pass = find_column(df_assessment, 'СК_ОГР_ПАСС')
-    col_lim_gruz = find_column(df_assessment, 'СК_ОГР_ГРУЗ')
 
-    if not col_kodnapr or not col_km_assess:
-        raise KeyError("В листе 'Оценка КМ' не найдены обязательные столбцы КОДНАПР или КМ.")
+def display_number(value):
+    """Формат без лишнего .0, с сохранением дробной части измерения."""
+    n = number_or_none(value)
+    return '-' if n is None else str(n).replace('.', ',')
 
-    target_directions = [24701, 24602, 24603]
-    df_assess_filtered = df_assessment[df_assessment[col_kodnapr].isin(target_directions)].copy()
-    if df_assess_filtered.empty:
-        raise ValueError("В листе 'Оценка КМ' не найдено записей для направлений 24701, 24602, 24603")
 
-    df_assess_filtered['MATCH_ПУТЬ'] = df_assess_filtered[col_path_assess].apply(safe_int)
-    df_assess_filtered['MATCH_КМ'] = df_assess_filtered[col_km_assess].apply(safe_int)
+def flag_on(value):
+    """Флаг ИС/МОСТ/ОБК/СТРЕЛКА: 1 означает наличие признака."""
+    return number_or_none(value) == 1
 
-    def make_speed_limit(row):
-        p = str(row[col_lim_pass]).split('.')[0].strip() if col_lim_pass and pd.notna(row[col_lim_pass]) else "-"
-        g = str(row[col_lim_gruz]).split('.')[0].strip() if col_lim_gruz and pd.notna(row[col_lim_gruz]) else "-"
-        if p in ['', 'nan', '-']: p = "-"
-        if g in ['', 'nan', '-']: g = "-"
-        if p == "-" and g == "-": return ""
-        return f"{p}/{g}"
 
-    df_assess_filtered['ОГРАНИЧЕНИЕ_СКОРОСТИ'] = df_assess_filtered.apply(make_speed_limit, axis=1)
+def canonical_type(value):
+    if is_missing(value):
+        raise ValueError('В листе «Отступления» есть запись без вида отступления.')
+    name = str(value).strip().upper()
+    return PARAM_ALIASES.get(name, name)
 
-    # --- Сбор и нормализация столбцов 'Отступления' ---
-    col_path_def = find_column(df_defects, 'ПУТЬ')
-    col_km_def = find_column(df_defects, 'КМ М') or find_column(df_defects, 'КМ')
-    col_meter = find_column(df_defects, 'МЕТР') or find_column(df_defects, 'М')
-    col_defect = find_column(df_defects, 'ОТСТУПЛЕНИЕ')
-    col_degree = find_column(df_defects, 'СТЕПЕНЬ')
-    col_ampl = find_column(df_defects, 'АМПЛИТУДА')
-    col_len = find_column(df_defects, 'ДЛИНА')
-    col_is = find_column(df_defects, 'ИС')
-    col_str = find_column(df_defects, 'СТРЕЛКА')
-    col_obk = find_column(df_defects, 'ОБК')
-    col_most = find_column(df_defects, 'МОСТ')
-    col_pr = find_column(df_defects, 'PR_PREDUPR')
-    col_score_def = find_column(df_defects, 'БАЛЛ')
-    col_def_lim_p = find_column(df_defects, 'СК_ОГР_ПАСС') or find_column(df_defects, 'ДОП_ПАСС')
 
-    if not col_km_def or not col_degree:
-        raise KeyError("В листе 'Отступления' не найдены столбцы КМ или СТЕПЕНЬ.")
+def normalize_keys(df, direction_col, path_col, km_col, sheet):
+    """Фильтруем направления, нормализуем все три ключа только для нужных путей."""
+    df = df.copy()
+    df[KEYS[0]] = checked_series(df[direction_col], exact_int, f'{sheet}: код направления')
+    df = df[df[KEYS[0]].isin(TARGET_DIRECTIONS)].copy()
+    df[KEYS[1]] = checked_series(df[path_col], normalize_path, f'{sheet}: путь')
+    df[KEYS[2]] = checked_series(df[km_col], exact_int, f'{sheet}: км')
+    if (df[KEYS[2]] < 0).any():
+        raise ValueError(f'{sheet}: отрицательный номер километра.')
+    return df
 
-    df_defects['MATCH_ПУТЬ'] = df_defects[col_path_def].apply(safe_int)
-    df_defects['MATCH_КМ'] = df_defects[col_km_def].apply(safe_int)
-    df_defects['INT_СТЕПЕНЬ'] = df_defects[col_degree].apply(safe_int)
 
-    if col_str:
-        df_defects['FILTER_СТРЕЛКА'] = df_defects[col_str].apply(safe_int)
-        df_defects = df_defects[df_defects['FILTER_СТРЕЛКА'] == 0]
+def prepare_assessment(raw, cols):
+    """Сохраняет каждую исходную оценку (балл, оценку и ограничение) отдельно."""
+    a = normalize_keys(raw, cols['direction'], cols['path'], cols['km'], 'ОценкаКМ')
+    if a.empty:
+        raise ValueError('В «ОценкаКМ» нет записей направлений 24701, 24602, 24603.')
+    a['PD_REPORT'] = checked_series(a[cols['pd']], normalize_pd, 'ОценкаКМ: ПД')
 
-    if col_defect:
-        df_defects['TMP_DEF_UPPER'] = df_defects[col_defect].astype(str).str.strip().str.upper()
-    else:
-        df_defects['TMP_DEF_UPPER'] = ""
+    # Будущие точечные исправления. Применяются только к указанному ошибочному ПД;
+    # направление и путь для этих двух километров пока не подтверждены.
+    a.loc[(a[KEYS[2]] == 176) & (a.PD_REPORT == 12), 'PD_REPORT'] = 13
+    a.loc[(a[KEYS[2]] == 68) & (a.PD_REPORT == 3), 'PD_REPORT'] = 2
 
-    df_defects['IS_DNPROF_VAL'] = df_defects['TMP_DEF_UPPER'] == 'ДНПРОФ'
-    df_defects['IS_PRU_VAL'] = df_defects['TMP_DEF_UPPER'] == 'ПРУ'
-    df_defects['IS_ANP_VAL'] = df_defects['TMP_DEF_UPPER'] == 'АНП'
-    df_defects['IS_ZAZ_VAL'] = df_defects['TMP_DEF_UPPER'] == 'ЗАЗ'
-    df_defects['IS_RSHK_VAL'] = df_defects['TMP_DEF_UPPER'] == 'РШК'
+    # Внутренний уникальный идентификатор строки нужен, поскольку тройка ключей
+    # может встречаться дважды при разделе километра между ПД.
+    a['ASSESS_ROW'] = a.index
+    return a
 
-    df_defects['IS_SPECIAL_PARAM'] = (
-        df_defects['IS_DNPROF_VAL'] | df_defects['IS_PRU_VAL'] | 
-        df_defects['IS_ANP_VAL'] | df_defects['IS_ZAZ_VAL'] | df_defects['IS_RSHK_VAL']
-    )
 
-    def keep_by_checkbox(row):
-        if not row['IS_SPECIAL_PARAM']:
-            return True 
-        if row['IS_DNPROF_VAL'] and inc_dnprof: return True
-        if row['IS_PRU_VAL'] and inc_pru: return True
-        if row['IS_ANP_VAL'] and inc_anp: return True
-        if row['IS_ZAZ_VAL'] and inc_zaz: return True
-        if row['IS_RSHK_VAL'] and inc_rshk: return True
-        return False
+def assign_assessment_rows(assessment, defects):
+    """Привязывает каждую строку отступления ровно к одной записи оценки.
 
-    df_defects = df_defects[df_defects.apply(keep_by_checkbox, axis=1)].copy()
-
-    # --- БЛОК АНАЛИЗА ПОВТОРОВ ИЗ БД С УЧЕТОМ РЕГУЛЯТОРА ПОГРЕШНОСТИ ---
-    df_defects['repeat_info'] = ""
-    if use_history and HAS_DB_MODULE and not df_defects.empty:
-        try:
-            db = TrackDatabase(db_path=DB_PATH)
-            
-            df_db_input = df_defects.copy()
-            df_db_input['km'] = df_db_input['MATCH_КМ']
-            df_db_input['meter'] = df_db_input[col_meter].apply(safe_int) if col_meter else 0
-            df_db_input['defect_type'] = df_db_input['TMP_DEF_UPPER']
-            df_db_input['degree'] = df_db_input['INT_СТЕПЕНЬ']
-            df_db_input['amplitude'] = df_db_input[col_ampl].apply(safe_int) if col_ampl else 0
-            df_db_input['length'] = df_db_input[col_len].apply(safe_int) if col_len else 0
-            
-            processed_chunks = []
-            dir_col = col_kodnapr if col_kodnapr in df_db_input else 'MATCH_ПУТЬ'
-            for (dir_val, path_val), group in df_db_input.groupby([dir_col, 'MATCH_ПУТЬ']):
-                analyzed_group = db.process_and_save_run(
-                    df_current=group,
-                    run_date=run_date_str,
-                    direction_code=str(dir_val).strip(),
-                    path_num=str(path_val).strip(),
-                    filename=getattr(uploaded_file, 'name', 'KVL_File.xlsx'),
-                    tolerance_m=tolerance_m  # Используем значение из ползунка!
-                )
-                processed_chunks.append(analyzed_group)
-                
-            if processed_chunks:
-                df_defects = pd.concat(processed_chunks, axis=0)
-        except Exception as db_err:
-            st.warning(f"⚠️ Ошибка при работе с базой данных повторов: {db_err}")
-            df_defects['repeat_info'] = ""
-
-    # --- ПРОВЕРКА ОГРАНИЧЕНИЙ ДЛЯ 2 СТЕПЕНИ (2к3ст) ---
-    def check_is_2_pr(row):
-        if row['IS_SPECIAL_PARAM']: return False 
-        if safe_int(row['INT_СТЕПЕНЬ']) != 2: return False
-        if col_pr:
-            pr_val = str(row[col_pr]).strip().upper()
-            if pr_val not in ['0', '0.0', '', 'NAN', 'NONE', '-']: return True
-        if col_def_lim_p and pd.notna(row[col_def_lim_p]):
-            try:
-                spd_p = float(row[col_def_lim_p])
-                if 0 < spd_p < 140: return True
-            except ValueError: pass
-        return False
-
-    df_defects['IS_2_PR'] = df_defects.apply(check_is_2_pr, axis=1)
-    df_defects['IS_2_REGULAR'] = (df_defects['INT_СТЕПЕНЬ'] == 2) & (~df_defects['IS_2_PR']) & (~df_defects['IS_SPECIAL_PARAM'])
-    df_defects['IS_3'] = (df_defects['INT_СТЕПЕНЬ'] == 3) & (~df_defects['IS_SPECIAL_PARAM'])
-    df_defects['IS_4'] = (df_defects['INT_СТЕПЕНЬ'] == 4) & (~df_defects['IS_SPECIAL_PARAM'])
-
-    if col_defect:
-        if col_is and inc_is:
-            df_defects['IS_PROSADKA_IS'] = (
-                df_defects['TMP_DEF_UPPER'].isin(['ПР.Л', 'ПР.П', 'ПР Л', 'ПР П']) & 
-                (df_defects['INT_СТЕПЕНЬ'] > 1) & 
-                (df_defects[col_is].apply(safe_int) == 1)
-            )
-        else:
-            df_defects['IS_PROSADKA_IS'] = False
-            
-        if col_ampl:
-            df_defects['IS_USH_CRITICAL'] = (
-                df_defects['TMP_DEF_UPPER'].isin(['УШ', 'УШ.']) & 
-                (df_defects[col_ampl].apply(safe_int) >= 1545)
-            )
-        else:
-            df_defects['IS_USH_CRITICAL'] = False
-
-        if inc_bridge_objects and col_ampl and (col_most or col_obk):
-            is_bridge = df_defects[col_most].apply(safe_int) == 1 if col_most else False
-            is_object = df_defects[col_obk].apply(safe_int) == 1 if col_obk else False
-            df_defects['IS_BRIDGE_OBJECT_CRITICAL'] = (
-                df_defects['TMP_DEF_UPPER'].isin(['ПР.Л', 'ПР.П', 'ПР Л', 'ПР П', 'П', 'П.']) &
-                (df_defects[col_ampl].apply(safe_int) > 20) & (is_bridge | is_object)
-            )
-        else:
-            df_defects['IS_BRIDGE_OBJECT_CRITICAL'] = False
-    else:
-        df_defects['IS_PROSADKA_IS'] = False
-        df_defects['IS_USH_CRITICAL'] = False
-        df_defects['IS_BRIDGE_OBJECT_CRITICAL'] = False
-
-    df_valid_defects = df_defects[
-        df_defects['INT_СТЕПЕНЬ'].isin([2, 3, 4]) | 
-        df_defects['IS_PROSADKA_IS'] | 
-        df_defects['IS_USH_CRITICAL'] |
-        df_defects['IS_BRIDGE_OBJECT_CRITICAL'] |
-        df_defects['IS_SPECIAL_PARAM']
-    ].copy()
-
-    def aggregate_km_defects(group):
-        count_2 = group['IS_2_REGULAR'].sum()
-        count_2_3 = group['IS_2_PR'].sum()
-        count_3 = group['IS_3'].sum()
-        count_4 = group['IS_4'].sum()
-        
-        dnprof_c = group['IS_DNPROF_VAL'].sum()
-        pru_c = group['IS_PRU_VAL'].sum()
-        anp_c = group['IS_ANP_VAL'].sum()
-        zaz_c = group['IS_ZAZ_VAL'].sum()
-        rshk_c = group['IS_RSHK_VAL'].sum()
-        
-        text_rows = group[
-            (group['IS_3'] | group['IS_4'] | group['IS_2_PR'] | 
-             group['IS_PROSADKA_IS'] | group['IS_USH_CRITICAL'] | group['IS_BRIDGE_OBJECT_CRITICAL']) & 
-            (~group['IS_SPECIAL_PARAM'])
-        ]
-        
-        if col_meter and col_defect:
-            text_rows = text_rows.drop_duplicates(subset=[col_meter, col_defect])
-        
-        list_desc = []
-        for _, row in text_rows.iterrows():
-            m_val = str(safe_int(row[col_meter])) if col_meter else "0"
-            def_type = str(row[col_defect]).strip() if col_defect else "ОТСТ"
-            deg_str = "2к3ст" if row['IS_2_PR'] else f"{safe_int(row['INT_СТЕПЕНЬ'])}ст"
-            ampl = str(safe_int(row[col_ampl])) if col_ampl else "0"
-            length = str(safe_int(row[col_len])) if col_len else "0"
-            def_score = str(safe_int(row[col_score_def])) if col_score_def else "0"
-            
-            rep_info = f" {row['repeat_info']}" if 'repeat_info' in row and pd.notna(row['repeat_info']) and str(row['repeat_info']).strip() != '' else ""
-            
-            tags = []
-            if col_obk and pd.notna(row[col_obk]) and str(row[col_obk]).strip() not in ['0', '0.0', '', '-']: tags.append("обк")
-            if col_most and pd.notna(row[col_most]) and str(row[col_most]).strip() not in ['0', '0.0', '', '-']: tags.append("м")
-            if col_is and pd.notna(row[col_is]) and str(row[col_is]).strip() not in ['0', '0.0', '', '-']: tags.append("ис")
-            
-            tag_str = " " + " ".join(tags) if tags else ""
-            desc = f"{m_val}-{def_type} {deg_str} {ampl}/{length}{tag_str.lower()} {def_score}б.{rep_info}"
-            list_desc.append(desc)
-            
-        final_text = ", ".join(list_desc) if list_desc else ""
-        
-        counts_list = []
-        if dnprof_c > 0: counts_list.append(f"Днпроф - {dnprof_c} шт.")
-        if pru_c > 0: counts_list.append(f"ПрУ - {pru_c} шт.")
-        if anp_c > 0: counts_list.append(f"Анп - {anp_c} шт.")
-        if zaz_c > 0: counts_list.append(f"Заз - {zaz_c} шт.")
-        if rshk_c > 0: counts_list.append(f"РШК - {rshk_c} шт.")
-        
-        if counts_list:
-            counts_str = ", ".join(counts_list)
-            if final_text:
-                final_text += f", {counts_str}"
+    Не внедряем справочник границ ПД: только два согласованных исключения.
+    Неизвестный конфликт или отсутствующая оценка — явная ошибка вместо
+    молчаливого дублирования/пропуска. Это проверка ключей, а не новый справочник.
+    """
+    index = {}
+    for key, group in assessment.groupby(KEYS, sort=False):
+        entries = list(zip(group.PD_REPORT, group.ASSESS_ROW))
+        if len(entries) > 1:
+            pds = {p for p, _ in entries}
+            if key == (24602, '2', 2229) and pds == {10, 11} and len(entries) == 2:
+                pass
+            elif key == (24603, '1', 2350) and pds == {13, 14} and len(entries) == 2:
+                pass
             else:
-                final_text = counts_str
-        
-        return pd.Series({
-            'КОЛ_ВО_2': count_2,
-            'КОЛ_ВО_2_3': count_2_3,
-            'КОЛ_ВО_3': count_3,
-            'КОЛ_ВО_4': count_4,
-            'ПЕРЕЧЕНЬ_ОТСТУПЛЕНИЙ': final_text
-        })
+                raise ValueError(f'Неоднозначная оценка КМ {key}, ПД {entries}. Требуется уточнение.')
+        index[key] = entries
 
-    if not df_valid_defects.empty:
-        df_aggregated = df_valid_defects.groupby(['MATCH_ПУТЬ', 'MATCH_КМ']).apply(aggregate_km_defects, include_groups=False).reset_index()
-        result_df = pd.merge(df_assess_filtered, df_aggregated, on=['MATCH_ПУТЬ', 'MATCH_КМ'], how='left')
-    else:
-        result_df = df_assess_filtered.copy()
-        result_df['КОЛ_ВО_2'] = 0
-        result_df['КОЛ_ВО_2_3'] = 0
-        result_df['КОЛ_ВО_3'] = 0
-        result_df['КОЛ_ВО_4'] = 0
-        result_df['ПЕРЕЧЕНЬ_ОТСТУПЛЕНИЙ'] = ""
+    assigned = []
+    pd_values = []
+    for direction, path, km, meter in defects[KEYS + ['METER']].itertuples(index=False, name=None):
+        key = (direction, path, km)
+        entries = index.get(key, [])
+        if not entries:
+            raise ValueError(f'Нет строки оценки КМ для отступления {key}, метр {meter}.')
+        # Для известных конфликтов идентификатор ПД определяет правило, а не порядок строк.
+        if key == (24602, '2', 2229):
+            target_pd = 10
+        elif key == (24603, '1', 2350):
+            if meter < 1:
+                raise ValueError(f'На км 2350 метраж {meter} вне согласованных границ ПД.')
+            target_pd = 13 if meter <= 500 else 14
+        else:
+            target_pd = entries[0][0]
+        matched = [(pd_num, row_id) for pd_num, row_id in entries if pd_num == target_pd]
+        if len(matched) != 1:
+            raise ValueError(f'Для {key}, метр {meter}, нужна одна строка оценки ПД {target_pd}.')
+        pd_num, row_id = matched[0]
+        assigned.append(row_id)
+        pd_values.append(pd_num)
+    result = defects.copy()
+    result['ASSESS_ROW'] = assigned
+    result['PD_REPORT'] = pd_values
+    return result
 
-    for col in ['КОЛ_ВО_2', 'КОЛ_ВО_2_3', 'КОЛ_ВО_3', 'КОЛ_ВО_4']:
-        result_df[col] = result_df[col].fillna(0).astype(int)
-        result_df[col] = result_df[col].apply(lambda x: "" if x == 0 else x)
-        
-    result_df['ПЕРЕЧЕНЬ_ОТСТУПЛЕНИЙ'] = result_df['ПЕРЕЧЕНЬ_ОТСТУПЛЕНИЙ'].fillna("")
 
-    output_data = {
-        'Направление': result_df[col_kodnapr],
-        'ПД': result_df[col_pd_assess] if col_pd_assess else "",
-        'Путь': result_df['MATCH_ПУТЬ'],
-        'Км': result_df['MATCH_КМ'],
-        'Оценка': result_df[col_rating],
-        'Балл': result_df[col_score_assess],
-        '2 ст': result_df['КОЛ_ВО_2'],
-        '2к3ст': result_df['КОЛ_ВО_2_3'],
-        '3 ст': result_df['КОЛ_ВО_3'],
-        '4 ст': result_df['КОЛ_ВО_4'],
-        'Огр. скорости': result_df['ОГРАНИЧЕНИЕ_СКОРОСТИ'],
-        'Перечень отступлений': result_df['ПЕРЕЧЕНЬ_ОТСТУПЛЕНИЙ']
-    }
-    final_df = pd.DataFrame(output_data)
+def prepare_defects(raw, cols, assessment):
+    """Подготавливает измерения и сохраняет все записи выбранных направлений до фильтрации."""
+    d = normalize_keys(raw, cols['direction'], cols['path'], cols['km'], 'Отступления')
+    d['METER'] = checked_series(d[cols['meter']], exact_int, 'Отступления: метр')
+    if (d.METER < 0).any():
+        raise ValueError('Отступления: отрицательный метраж.')
+    d['TYPE'] = d[cols['type']].apply(canonical_type)
+    d['DEGREE'] = checked_series(d[cols['degree']], exact_int, 'Отступления: степень')
+    for field in ('ampl', 'length', 'score'):
+        d[field.upper()] = d[cols[field]].apply(number_or_none)
+    # Как и раньше, стрелочные отступления не входят в этот план.
+    if cols['switch']:
+        d = d.loc[~d[cols['switch']].apply(lambda x: (number_or_none(x) or 0) != 0).astype(bool)].copy()
+    unknown = sorted(set(d.TYPE) - MAIN_PARAMS - EXTRA_PARAMS)
+    if unknown:
+        raise ValueError(f'Неизвестные виды отступлений: {", ".join(unknown)}. Уточните их классификацию.')
+    d = assign_assessment_rows(assessment, d)
+    d['repeat_info'] = ''
+    return d
 
-    for i in range(1, 11):
-        final_df[f"График_{i}"] = ""
 
-    def pd_sheet_sort_key(name):
-        digits = ''.join(c for c in str(name) if c.isdigit())
-        return int(digits) if digits else 999
+def select_parameters(defects, options):
+    """Галочки влияют на вывод дополнительных типов, но не на основные счётчики.
 
-    final_df['ПД'] = final_df['ПД'].astype(str).str.strip()
-    unique_pds = [x for x in final_df['ПД'].unique() if x not in ['', 'nan', 'None']]
-    unique_pds_sorted = sorted(unique_pds, key=pd_sheet_sort_key)
+    Кривая остаётся видимой без отдельного чекбокса, как в исходной версии.
+    ОШК — основной параметр, не является РШК.
+    """
+    enabled = set(MAIN_PARAMS) | {'КРИВАЯ'}
+    for option, types in {
+        'inc_dnprof': {'ДНПРОФ'}, 'inc_pru': {'ПРУ'}, 'inc_anp': {'АНП'},
+        'inc_zaz': {'ЗАЗ.П', 'ЗАЗ.Л', 'ЗАЗ'}, 'inc_rshk': {'РШК'},
+    }.items():
+        if options[option]:
+            enabled.update(types)
+    return defects[defects.TYPE.isin(enabled)].copy()
 
+
+def classify_defects(d, cols, options):
+    """Сохраняет прежние условия степени 2к3ст, ИС, мостов и уширения.
+
+    Дополнительные параметры никогда не увеличивают G:J, в том числе Кривая.
+    """
+    d = d.copy()
+    # При пустом листе сохраняем структуру и корректный тип масок.
+    if d.empty:
+        for col in ('IS_2_PR', 'IS_2_REGULAR', 'IS_3', 'IS_4', 'IS_PROSADKA_IS', 'IS_USH_CRITICAL', 'IS_BRIDGE_OBJECT_CRITICAL'):
+            d[col] = pd.Series(False, index=d.index, dtype=bool)
+        return d
+    main = d.TYPE.isin(MAIN_PARAMS)
+    pr = d[cols['pr']].apply(lambda x: str(x).strip().upper() not in {'0', '0.0', '0,0', '', 'NAN', 'NONE', '-'}) if cols['pr'] else pd.Series(False, index=d.index)
+    speed = d[cols['speed']].apply(lambda x: (n := number_or_none(x)) is not None and 0 < n < 140) if cols['speed'] else pd.Series(False, index=d.index)
+    d['IS_2_PR'] = main & (d.DEGREE == 2) & (pr | speed)
+    d['IS_2_REGULAR'] = main & (d.DEGREE == 2) & ~d.IS_2_PR
+    d['IS_3'] = main & (d.DEGREE == 3)
+    d['IS_4'] = main & (d.DEGREE == 4)
+    def flags(field):
+        return d[cols[field]].apply(flag_on) if cols[field] else pd.Series(False, index=d.index)
+    d['IS_PROSADKA_IS'] = options['inc_is'] & d.TYPE.isin({'ПР.Л', 'ПР.П'}) & (d.DEGREE > 1) & flags('is')
+    d['IS_USH_CRITICAL'] = (d.TYPE == 'УШ') & d.AMPL.apply(lambda x: pd.notna(x) and x >= 1545)
+    d['IS_BRIDGE_OBJECT_CRITICAL'] = (options['inc_bridge_objects'] & d.TYPE.isin({'ПР.Л', 'ПР.П', 'П'})
+                                      & d.AMPL.apply(lambda x: pd.notna(x) and x > 20)
+                                      & (flags('bridge') | flags('obk')))
+    return d
+
+
+def aggregate_defects(d, cols):
+    """Собирает счётчики и текст L по уникальной строке оценки.
+
+    По договорённости количество — число строк исходных отступлений нужной
+    степени. Старое правило удаления дублей только в тексте используется для
+    совпадающих видимых описаний, а не для счётчиков.
+    """
+    results = []
+    for row_id, group in d.groupby('ASSESS_ROW', sort=False):
+        counts = [int(group[c].sum()) for c in ('IS_2_REGULAR', 'IS_2_PR', 'IS_3', 'IS_4')]
+        detailed = group[group.IS_2_PR | group.IS_3 | group.IS_4 | group.IS_PROSADKA_IS |
+                         group.IS_USH_CRITICAL | group.IS_BRIDGE_OBJECT_CRITICAL |
+                         group.TYPE.isin({'ЗАЗ.П', 'ЗАЗ.Л', 'ЗАЗ', 'КРИВАЯ'})]
+        descriptions = []
+        seen = set()
+        for _, row in detailed.iterrows():
+            meter = row.METER
+            typ = str(row[cols['type']]).strip()
+            repeat = str(row.repeat_info).strip() if pd.notna(row.repeat_info) else ''
+            if row.TYPE in {'ЗАЗ.П', 'ЗАЗ.Л', 'ЗАЗ'}:
+                # Зазоры отображаются отдельно в миллиметрах, без степени и баллов.
+                desc = f'{meter}-{typ} {display_number(row.AMPL)} мм'
+            else:
+                degree = '2к3ст' if row.IS_2_PR else f'{row.DEGREE}ст'
+                tags = [label for field, label in [('obk', 'обк'), ('bridge', 'м'), ('is', 'ис')]
+                        if cols[field] and flag_on(row[cols[field]])]
+                tag_str = ' ' + ' '.join(tags) if tags else ''
+                # Для строки «Кривая» в старом отчёте отсутствие амплитуды
+                # обозначалось 0/0; сохраняем именно этот согласованный формат.
+                def measurement(value):
+                    return '0' if row.TYPE == 'КРИВАЯ' and is_missing(value) else display_number(value)
+
+                desc = (f'{meter}-{typ} {degree} {measurement(row.AMPL)}/{measurement(row.LENGTH)}'
+                        f'{tag_str} {measurement(row.SCORE)}б.')
+            if repeat:
+                desc += f' {repeat}'
+            # Не скрываем различные измерения одного вида на одном метре.
+            if desc not in seen:
+                descriptions.append(desc)
+                seen.add(desc)
+
+        # Дополнительные параметры сохраняют старый формат отдельных количеств.
+        # Лишнего счётчика ЗАЗ нет: каждый зазор уже выведен своим текстом.
+        for typ, label in [('ДНПРОФ', 'Днпроф'), ('ПРУ', 'ПрУ'), ('АНП', 'Анп'), ('РШК', 'РШК')]:
+            n = int((group.TYPE == typ).sum())
+            if n:
+                descriptions.append(f'{label} - {n} шт.')
+        results.append([row_id, *counts, ', '.join(descriptions)])
+    return pd.DataFrame(results, columns=['ASSESS_ROW', *COUNT_COLS, 'Перечень отступлений'])
+
+
+def get_speed(row, cols):
+    """Скорости из «ОценкаКМ» оставляем исходными: не перерассчитываем их по ПД."""
+    values = [display_number(row[c]) if c else '-' for c in (cols['speed_p'], cols['speed_g'])]
+    return '' if values == ['-', '-'] else '/'.join(values)
+
+
+def add_history(defects, assessment, run_date_str, filename, tolerance_m):
+    """История группируется только по настоящему коду направления и пути.
+
+    Записываем все нестрелочные отступления выбранных направлений, независимо от
+    текущего состояния галочек. Поэтому повторное формирование плана с другими
+    галочками не стирает дополнительные параметры из исторического прохода.
+    """
+    if not HAS_DB_MODULE:
+        raise RuntimeError('Для истории повторов требуется db_manager.py. Установите модуль или отключите историю.')
+    db = TrackDatabase(db_path=DB_PATH)
+    d = defects.copy()
+    for dest, source in [('km', KEYS[2]), ('meter', 'METER'), ('defect_type', 'TYPE'), ('degree', 'DEGREE'),
+                         ('amplitude', 'AMPL'), ('length', 'LENGTH'), ('pd', 'PD_REPORT')]:
+        d[dest] = d[source]
+    chunks = []
+    # Даже проход без отступлений нужно зарегистрировать, чтобы история не перескакивала
+    # через такой проход при поиске предыдущей даты.
+    for direction, path in assessment[KEYS[:2]].drop_duplicates().itertuples(index=False, name=None):
+        group = d[(d[KEYS[0]] == direction) & (d[KEYS[1]] == path)]
+        chunks.append(db.process_and_save_run(group, run_date=run_date_str,
+                                              direction_code=str(direction), path_num=str(path),
+                                              filename=filename, tolerance_m=tolerance_m))
+    return pd.concat(chunks).sort_index() if chunks else d
+
+
+def build_plan_dataframe(uploaded_file, run_date_str='2026-01-01', use_history=True, tolerance_m=10,
+                         inc_bridge_objects=False, inc_is=False, inc_dnprof=False, inc_pru=False,
+                         inc_anp=False, inc_zaz=False, inc_rshk=False):
+    """Читает Excel и возвращает итоговую таблицу до форматирования. Удобно для тестов."""
+    options = dict(inc_bridge_objects=inc_bridge_objects, inc_is=inc_is, inc_dnprof=inc_dnprof,
+                   inc_pru=inc_pru, inc_anp=inc_anp, inc_zaz=inc_zaz, inc_rshk=inc_rshk)
+    with pd.ExcelFile(uploaded_file) as xl:
+        assessment_sheet = find_sheet_smart(xl, 'ОценкаКМ')
+        defects_sheet = find_sheet_smart(xl, 'Отступления')
+        if not assessment_sheet or not defects_sheet:
+            raise ValueError('В книге необходимы листы «ОценкаКМ» и «Отступления».')
+        raw_a = xl.parse(assessment_sheet)
+        raw_d = xl.parse(defects_sheet)
+
+    # Имена направления в двух таблицах отличаются: КОДНАПР / КОДНАПРВ.
+    # Номер пути ни при каких обстоятельствах не заменяет код направления.
+    a = lambda *names, **kw: get_col(raw_a, assessment_sheet, *names, **kw)
+    d = lambda *names, **kw: get_col(raw_d, defects_sheet, *names, **kw)
+    ac = dict(direction=a('КОДНАПР', 'КОДНАПРВ'), path=a('ПУТЬ'), km=a('КМ'), pd=a('ПД'),
+              rating=a('ОЦЕНКА'), score=a('БАЛЛ'), speed_p=a('СК_ОГР_ПАСС', required=False),
+              speed_g=a('СК_ОГР_ГРУЗ', required=False))
+    dc = dict(direction=d('КОДНАПРВ', 'КОДНАПР'), path=d('ПУТЬ'), km=d('КМ', 'КМ М'),
+              meter=d('М', 'МЕТР'), type=d('ОТСТУПЛЕНИЕ'), degree=d('СТЕПЕНЬ'),
+              ampl=d('АМПЛИТУДА'), length=d('ДЛИНА'), score=d('БАЛЛ'),
+              switch=d('СТРЕЛКА'), pr=d('PR_PREDUPR', required=False),
+              speed=d('СК_ОГР_ПАСС', 'ДОП_ПАСС', required=False),
+              obk=d('ОБК', required=False), bridge=d('МОСТ', required=False))
+    dc['is'] = d('ИС', required=False)
+    if dc['pr'] is None and dc['speed'] is None:
+        raise ValueError('Нужны PR_PREDUPR или СК_ОГР_ПАСС для определения 2к3ст.')
+    if inc_is and not dc['is']:
+        raise ValueError('Для выборки ИС нужен столбец ИС.')
+    if inc_bridge_objects and (not dc['obk'] or not dc['bridge']):
+        raise ValueError('Для выборки мостов/обкатки нужны МОСТ и ОБК.')
+    assessment = prepare_assessment(raw_a, ac)
+    defects = prepare_defects(raw_d, dc, assessment)
+
+    # Проверяем правила классификации до первой записи в SQLite.
+    selected = classify_defects(select_parameters(defects, options), dc, options)
+
+    if use_history:
+        if isinstance(uploaded_file, (str, os.PathLike)):
+            filename = Path(uploaded_file).name
+        else:
+            filename = getattr(uploaded_file, 'name', 'KVL_File.xlsx')
+        defects = add_history(defects, assessment, run_date_str, filename, tolerance_m)
+        selected['repeat_info'] = defects['repeat_info'].reindex(selected.index)
+
+    aggregated = aggregate_defects(selected, dc)
+    # Отступления уже распределены по уникальным строкам оценки с использованием
+    # всех трёх координатных ключей. validate не разрешает незаметное размножение.
+    result = assessment.merge(aggregated, on='ASSESS_ROW', how='left', validate='one_to_one')
+    out = pd.DataFrame({
+        'Направление': result[KEYS[0]], 'ПД': result.PD_REPORT.astype(str),
+        'Путь': result[KEYS[1]].map(lambda x: int(x) if x.isdigit() else x), 'Км': result[KEYS[2]],
+        'Оценка': result[ac['rating']], 'Балл': result[ac['score']],
+    })
+    for col in COUNT_COLS:
+        out[col] = result[col].map(lambda n: int(n) if pd.notna(n) and n else '')
+    out['Огр. скорости'] = result.apply(get_speed, axis=1, cols=ac)
+    out['Перечень отступлений'] = result['Перечень отступлений'].fillna('')
+    for i in range(1, GRAPH_COUNT + 1):
+        out[f'График_{i}'] = ''
+    return out
+
+
+def text_width(text):
+    """Приближённая ширина текста Arial в единицах ширины цифры Excel.
+
+    Консервативная оценка помогает подобрать высоту без COM/установленного Excel.
+    """
+    return sum(0.55 if c in ' .,;:!|iIl' else 1.45 if c in 'ШЩМЖЮФЫW@' else 1.10 for c in str(text))
+
+
+def wrapped_line_count(text, width):
+    """Оценивает перенос по словам с запасом на поля и жирный текст."""
+    limit = max(1, width - 4) * 0.90
+    count = 0
+    for paragraph in str(text).split('\n'):
+        current = 0.0
+        count += 1
+        for word in paragraph.split():
+            length = text_width(word)
+            if current and current + 0.55 + length > limit:
+                count += 1
+                current = 0.0
+            while length > limit:
+                count += 1
+                length -= limit
+            current = length if not current else current + 0.55 + length
+    return max(1, count)
+
+
+def format_worksheet(ws, title):
+    """Оформление плана по прежнему образцу: сетка, жирная оценка 2, печать А3."""
+    last_col = 12 + GRAPH_COUNT
+    last_row = ws.max_row
+    # Ширина L адаптируется к самому длинному списку на листе; верхний предел
+    # оставляет место для всех 20 граф в одной печатной ширине А3.
+    max_text_width = max((text_width(ws.cell(r, 12).value or '') for r in range(5, last_row + 1)), default=0)
+    l_width = min(75, max(43, round(max_text_width + 5)))
+    widths = [13, 7, 7, 8, 8, 8, 7, 8, 7, 7, 12, l_width] + [3.3] * GRAPH_COUNT
+    for col_idx, width in enumerate(widths, 1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+    ws.sheet_view.showGridLines = False
+    ws.freeze_panes = 'E5'
+    ws.merge_cells(start_row=1, start_column=1, end_row=2, end_column=last_col)
+    ws['A1'] = f'ПЛАН УСТРАНЕНИЯ ОТСТУПЛЕНИЙ {title.upper()}'
+    ws['A1'].font = Font(name='Arial', size=16, bold=True)
+    center = Alignment(horizontal='center', vertical='center')
+    ws['A1'].alignment = center
+    ws.row_dimensions[4].height = 35
+    header = Font(name='Arial', size=10)
+    normal = Font(name='Arial', size=11)
+    bold = Font(name='Arial', size=11, bold=True)
+    thin = Side(style='thin', color='000000')
+    thick = Side(style='medium', color='000000')
+    for r in range(4, last_row + 1):
+        if r > 4:
+            text = ws.cell(r, 12).value or ''
+            lines = wrapped_line_count(text, l_width)
+            height = max(24, 16 * lines + 8)
+            if height > 409:
+                raise ValueError(f'{title}, строка {r}: перечень слишком длинный для одной строки Excel.')
+            ws.row_dimensions[r].height = height
+        rating_2 = r > 4 and str(ws.cell(r, 5).value).strip() in {'2', '2.0'}
+        for c in range(1, last_col + 1):
+            cell = ws.cell(r, c)
+            cell.font = header if r == 4 else (bold if rating_2 else normal)
+            cell.alignment = Alignment(horizontal='center' if c != 12 or r == 4 else 'left',
+                                       vertical='center', wrap_text=(r == 4 or c == 12))
+            cell.border = Border(left=thick if c == 1 else thin, right=thick if c == last_col else thin,
+                                 top=thick if r == 4 else thin, bottom=thick if r == last_row else thin)
+            if r == 4 and c > 12:
+                cell.value = None  # Графы M–AF заполняются при планировании работ.
+    ws.sheet_properties.pageSetUpPr = PageSetupProperties(fitToPage=True, autoPageBreaks=False)
+    ws.page_setup.orientation = ws.ORIENTATION_LANDSCAPE
+    ws.page_setup.paperSize = ws.PAPERSIZE_A3
+    ws.page_setup.fitToWidth = 1  # Не разрываем график по горизонтали.
+    ws.page_setup.fitToHeight = 0  # Несколько страниц по высоте, без чрезмерного сжатия.
+    ws.page_margins = PageMargins(left=.25, right=.25, top=.25, bottom=.25, header=.1, footer=.1)
+    ws.print_area = f'A1:AF{last_row}'
+    ws.print_title_rows = '1:4'
+    ws.print_options.horizontalCentered = True
+
+
+def process_track_data(uploaded_file, run_date_str='2026-01-01', use_history=True, tolerance_m=10,
+                       inc_bridge_objects=False, inc_is=False, inc_dnprof=False, inc_pru=False,
+                       inc_anp=False, inc_zaz=False, inc_rshk=False):
+    """Совместимый интерфейс: возвращает готовую Excel-книгу в виде байтов."""
+    final_df = build_plan_dataframe(uploaded_file, run_date_str, use_history, tolerance_m,
+                                    inc_bridge_objects, inc_is, inc_dnprof, inc_pru,
+                                    inc_anp, inc_zaz, inc_rshk)
     output = io.BytesIO()
     with pd.ExcelWriter(output, engine='openpyxl') as writer:
-        for pd_name in unique_pds_sorted:
+        for pd_name in sorted(final_df['ПД'].unique(), key=int):
             df_pd = final_df[final_df['ПД'] == pd_name].copy()
-            df_pd.sort_values(by=['Направление', 'Путь', 'Км'], ascending=[True, True, True], inplace=True)
-            
-            sheet_title = f"ПД-{pd_name}" if not str(pd_name).startswith('ПД') else str(pd_name)
-            df_pd.to_excel(writer, sheet_name=sheet_title, index=False, startrow=3)
-            
-            workbook = writer.book
-            worksheet = workbook[sheet_title]
-            
-            worksheet.page_setup.orientation = worksheet.ORIENTATION_LANDSCAPE
-            worksheet.page_setup.paperSize = worksheet.PAPERSIZE_A3
-            
-            align_header = Alignment(horizontal='center', vertical='center', wrap_text=True)
-            align_center = Alignment(horizontal='center', vertical='center')
-            align_left = Alignment(horizontal='left', vertical='center')
-            
-            font_title = Font(name='Arial', size=16, bold=True)
-            font_header = Font(name='Arial', size=10, bold=False)  
-            font_bold_cell = Font(name='Arial', size=11, bold=True)
-            font_normal_cell = Font(name='Arial', size=11, bold=False)
-            
-            thin_side = Side(border_style="thin", color="000000")
-            thick_side = Side(border_style="medium", color="000000")
-            border_cell = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
-            
-            worksheet.merge_cells(start_row=1, start_column=1, end_row=2, end_column=worksheet.max_column)
-            title_cell = worksheet.cell(row=1, column=1)
-            title_cell.value = f"ПЛАН УСТРАНЕНИЯ ОТСТУПЛЕНИЙ {sheet_title.upper()}"
-            title_cell.font = font_title
-            title_cell.alignment = align_center
-            
-            worksheet.row_dimensions[4].height = 35
-            
-            for col_idx in range(1, worksheet.max_column + 1):
-                cell = worksheet.cell(row=4, column=col_idx)
-                cell.alignment = align_header
-                cell.font = font_header
-                cell.border = border_cell
-                
-                if col_idx > 12:
-                    cell.value = ""
-            
-            for row_idx in range(5, worksheet.max_row + 1):
-                worksheet.row_dimensions[row_idx].height = 24
-                rating_value = str(worksheet.cell(row=row_idx, column=5).value).strip()
-                is_rating_2 = (rating_value == '2' or rating_value == '2.0')
-                
-                for col_idx in range(1, worksheet.max_column + 1):
-                    cell = worksheet.cell(row=row_idx, column=col_idx)
-                    cell.border = border_cell
-                    
-                    if col_idx == 12:
-                        cell.alignment = align_left
-                    else:
-                        cell.alignment = align_center
-                        
-                    cell.font = font_bold_cell if is_rating_2 else font_normal_cell
+            # Числовые пути сортируем как числа, буквенные — как идентификаторы.
+            df_pd.sort_values(['Направление', 'Путь', 'Км'], inplace=True,
+                              key=lambda s: s.map(lambda v: f'{int(v):010d}' if str(v).isdigit() else str(v)) if s.name == 'Путь' else s)
+            title = f'ПД-{pd_name}'
+            df_pd.to_excel(writer, sheet_name=title, index=False, startrow=3)
+            format_worksheet(writer.sheets[title], title)
+    return output.getvalue()
 
-            for r in range(4, worksheet.max_row + 1):
-                for c in range(1, worksheet.max_column + 1):
-                    cell = worksheet.cell(row=r, column=c)
-                    l = thick_side if c == 1 else cell.border.left
-                    rt = thick_side if c == worksheet.max_column else cell.border.right
-                    t = thick_side if r == 4 else cell.border.top
-                    b = thick_side if r == worksheet.max_row else cell.border.bottom
-                    cell.border = Border(left=l, right=rt, top=t, bottom=b)
 
-            for col_idx in range(1, worksheet.max_column + 1):
-                col_letter = get_column_letter(col_idx)
-                
-                if col_idx in [1, 2, 5, 6]:
-                    worksheet.column_dimensions[col_letter].width = 13
-                elif col_idx in [3, 4, 7, 8, 9, 10]:
-                    worksheet.column_dimensions[col_letter].width = 9
-                elif col_idx == 11:
-                    worksheet.column_dimensions[col_letter].width = 14
-                elif col_idx == 12:
-                    worksheet.column_dimensions[col_letter].width = 75
-                else:
-                    worksheet.column_dimensions[col_letter].width = 7
-                    
-    processed_data = output.getvalue()
-    return processed_data
+def main():
+    """Веб-интерфейс. Отдельный запуск позволяет тестировать расчёты без Streamlit."""
+    import streamlit as st
 
-# --- Веб-Интерфейс Streamlit ---
-st.set_page_config(page_title="ЧП-22 Планирование", layout="wide")
-st.title("🚂 ЧП-22 Планирование")
-st.subheader("Формирование плана устранения отступлений с учетом повторов")
+    # --- Веб-Интерфейс Streamlit ---
+    st.set_page_config(page_title="ЧП-22 Планирование", layout="wide")
+    st.title("🚂 ЧП-22 Планирование")
+    st.subheader("Формирование плана устранения отступлений с учетом повторов")
 
-# --- БОКОВАЯ ПАНЕЛЬ: Управление Базой Данных Повторов ---
-with st.sidebar:
-    st.header("🗄️ База данных проходов")
-    if os.path.exists(DB_PATH):
-        try:
-            conn = sqlite3.connect(DB_PATH)
-            query = """
-            SELECT 
-                r.run_date AS "Дата проезда",
-                r.direction_code AS "Код напр.",
-                r.path_num AS "Путь",
-                r.filename AS "Файл",
-                COUNT(d.id) AS "Отступлений"
-            FROM runs r
-            LEFT JOIN defects d ON r.id = d.run_id
-            GROUP BY r.id
-            ORDER BY r.run_date DESC
-            """
-            runs_df = pd.read_sql_query(query, conn)
-            conn.close()
-
-            if not runs_df.empty:
-                st.markdown("**Загруженные проходы в БД:**")
-                st.dataframe(runs_df, use_container_width=True, hide_index=True)
-            else:
-                st.info("База данных пуста (проходы не загружены).")
-        except Exception as db_read_err:
-            st.error(f"Ошибка чтения БД: {db_read_err}")
-            
-        st.markdown("---")
-        
-        if "confirm_clear_db" not in st.session_state:
-            st.session_state.confirm_clear_db = False
-
-        if not st.session_state.confirm_clear_db:
-            if st.button("🗑️ Очистить базу данных", type="secondary", use_container_width=True):
-                st.session_state.confirm_clear_db = True
-                st.rerun()
-        else:
-            st.warning("⚠️ Вы уверены? Вся история проходов и повторов будет удалена!")
-            c_yes, c_no = st.columns(2)
-            with c_yes:
-                if st.button("Да, удалить", type="primary", use_container_width=True):
-                    try:
-                        conn = sqlite3.connect(DB_PATH)
-                        cursor = conn.cursor()
-                        cursor.execute("DELETE FROM defects;")
-                        cursor.execute("DELETE FROM runs;")
-                        conn.commit()
-                        conn.close()
-                        st.session_state.confirm_clear_db = False
-                        st.toast("✅ База данных успешно очищена!")
-                        st.rerun()
-                    except Exception as clear_err:
-                        st.error(f"Ошибка очистки: {clear_err}")
-            with c_no:
-                if st.button("Отмена", use_container_width=True):
-                    st.session_state.confirm_clear_db = False
-                    st.rerun()
-    else:
-        st.info("Файл БД еще не создан. Он появится при первой загрузке файла КВЛ-П.")
-
-# --- ОСНОВНАЯ ОБЛАСТЬ ИНТЕРФЕЙСА ---
-uploaded_file = st.file_uploader("Выберите исходный Excel-файл КВЛ-П", type=["xlsx", "xls"])
-
-st.markdown("### 📅 Настройки прохода вагона и базы истории повторов:")
-c_date, c_hist, c_tol = st.columns([1.2, 1.5, 1.5])
-
-with c_date:
-    run_date = st.date_input("Дата прохода вагона", value=datetime.today())
-    run_date_str = run_date.strftime("%Y-%m-%d")
-
-with c_hist:
-    use_history = st.checkbox("Накапливать историю повторов в БД (SQLite)", value=True)
-    if not HAS_DB_MODULE and use_history:
-        st.info("💡 Модуль 'db_manager.py' не найден в корне проекта.")
-
-with c_tol:
-    # --- РЕГУЛЯТОР ВЕЛИЧИНЫ СОВПАДЕНИЯ МЕТРОВ ---
-    tolerance_m = st.slider(
-        "Регулировка совпадения повторов (± метров):",
-        min_value=1,
-        max_value=50,
-        value=4,
-        step=1,
-        help="Задаёт допустимое смещение координаты отступления между проездами. Если новое отступление попадает в эту дистанцию от старого, оно помечается как повтор."
-    )
-
-# --- УПРАВЛЕНИЕ ГАЛОЧКАМИ (КНОПКА «ВЫБРАТЬ ВСЕ») ---
-checkbox_keys = ["inc_bridge_objects", "inc_is", "inc_dnprof", "inc_pru", "inc_anp", "inc_zaz", "inc_rshk"]
-
-for key in checkbox_keys:
-    if key not in st.session_state:
-        st.session_state[key] = False
-
-st.markdown("### 🛠️ Настройки включаемых в анализ параметров путеизмерителя:")
-
-c_btn, c_space = st.columns([1, 3])
-with c_btn:
-    all_selected = all(st.session_state[k] for k in checkbox_keys)
-    btn_label = "❌ Снять все" if all_selected else "☑️ Выбрать все"
-    if st.button(btn_label, use_container_width=True):
-        new_state = not all_selected
-        for k in checkbox_keys:
-            st.session_state[k] = new_state
-        st.rerun()
-
-col1, col2 = st.columns(2)
-
-with col1:
-    inc_bridge_objects = st.checkbox(
-        "Включить выборку просадок > 20 мм на МОСТАХ или в Обкатке (МОСТ=1 / ОБК=1)", 
-        key="inc_bridge_objects"
-    )
-    inc_is = st.checkbox("Включить просадки на изолированных стыках (ИС)", key="inc_is")
-    inc_dnprof = st.checkbox("Включить длинные профильные неровности (ДНПРОФ)", key="inc_dnprof")
-    inc_pru = st.checkbox("Включить отклонения от уровня в кривых (ПРУ)", key="inc_pru")
-
-with col2:
-    inc_anp = st.checkbox("Включить непогашенное ускорение (АНП)", key="inc_anp")
-    inc_zaz = st.checkbox("Включить стыковые зазоры (ЗАЗ)", key="inc_zaz")
-    inc_rshk = st.checkbox("Включить разность ширины колеи (РШК)", key="inc_rshk")
-
-if uploaded_file is not None:
-    if st.button("Сформировать План-График ЧП-22", type="primary"):
-        with st.spinner("⏳ Выполняется анализ и формирование форм для печати..."):
+    # --- БОКОВАЯ ПАНЕЛЬ: Управление Базой Данных Повторов ---
+    with st.sidebar:
+        st.header("🗄️ База данных проходов")
+        st.caption(f"Файл БД: {DB_PATH}")
+        if os.path.exists(DB_PATH):
             try:
-                excel_data = process_track_data(
-                    uploaded_file, 
-                    run_date_str=run_date_str,
-                    use_history=use_history,
-                    tolerance_m=tolerance_m,
-                    inc_bridge_objects=inc_bridge_objects,
-                    inc_is=inc_is,
-                    inc_dnprof=inc_dnprof,
-                    inc_pru=inc_pru,
-                    inc_anp=inc_anp,
-                    inc_zaz=inc_zaz,
-                    inc_rshk=inc_rshk
-                )
+                conn = sqlite3.connect(DB_PATH)
+                query = """
+                SELECT 
+                    r.run_date AS "Дата проезда",
+                    r.direction_code AS "Код напр.",
+                    r.path_num AS "Путь",
+                    r.filename AS "Файл",
+                    COUNT(d.id) AS "Отступлений"
+                FROM runs r
+                LEFT JOIN defects d ON r.id = d.run_id
+                GROUP BY r.id
+                ORDER BY r.run_date DESC
+                """
+                runs_df = pd.read_sql_query(query, conn)
+                conn.close()
+
+                if not runs_df.empty:
+                    st.markdown("**Загруженные проходы в БД:**")
+                    st.dataframe(runs_df, use_container_width=True, hide_index=True)
+                else:
+                    st.info("База данных пуста (проходы не загружены).")
+            except Exception as db_read_err:
+                st.error(f"Ошибка чтения БД: {db_read_err}")
+            
+            st.markdown("---")
+        
+            if "confirm_clear_db" not in st.session_state:
+                st.session_state.confirm_clear_db = False
+
+            if not st.session_state.confirm_clear_db:
+                if st.button("🗑️ Очистить базу данных", type="secondary", use_container_width=True):
+                    st.session_state.confirm_clear_db = True
+                    st.rerun()
+            else:
+                st.warning("⚠️ Вы уверены? Вся история проходов и повторов будет удалена!")
+                c_yes, c_no = st.columns(2)
+                with c_yes:
+                    if st.button("Да, удалить", type="primary", use_container_width=True):
+                        try:
+                            conn = sqlite3.connect(DB_PATH)
+                            cursor = conn.cursor()
+                            cursor.execute("DELETE FROM defects;")
+                            cursor.execute("DELETE FROM runs;")
+                            conn.commit()
+                            conn.close()
+                            st.session_state.confirm_clear_db = False
+                            st.toast("✅ База данных успешно очищена!")
+                            st.rerun()
+                        except Exception as clear_err:
+                            st.error(f"Ошибка очистки: {clear_err}")
+                with c_no:
+                    if st.button("Отмена", use_container_width=True):
+                        st.session_state.confirm_clear_db = False
+                        st.rerun()
+        else:
+            st.info("Файл БД еще не создан. Он появится при первой загрузке файла КВЛ-П.")
+
+    # --- ОСНОВНАЯ ОБЛАСТЬ ИНТЕРФЕЙСА ---
+    uploaded_file = st.file_uploader("Выберите исходный Excel-файл КВЛ-П", type=["xlsx", "xls"])
+
+    st.markdown("### 📅 Настройки прохода вагона и базы истории повторов:")
+    c_date, c_hist, c_tol = st.columns([1.2, 1.5, 1.5])
+
+    with c_date:
+        run_date = st.date_input("Дата прохода вагона", value=datetime.today())
+        run_date_str = run_date.strftime("%Y-%m-%d")
+
+    with c_hist:
+        use_history = st.checkbox("Накапливать историю повторов в БД (SQLite)", value=True)
+        if not HAS_DB_MODULE and use_history:
+            st.error("Модуль db_manager.py не найден. Установите его рядом с программой или в корне проекта.")
+
+    with c_tol:
+        # --- РЕГУЛЯТОР ВЕЛИЧИНЫ СОВПАДЕНИЯ МЕТРОВ ---
+        tolerance_m = st.slider(
+            "Регулировка совпадения повторов (± метров):",
+            min_value=1,
+            max_value=50,
+            value=4,
+            step=1,
+            help="Сравниваются только однотипные отступления одного направления, пути и километра в пределах указанного метража."
+        )
+
+    # --- УПРАВЛЕНИЕ ГАЛОЧКАМИ (КНОПКА «ВЫБРАТЬ ВСЕ») ---
+    checkbox_keys = ["inc_bridge_objects", "inc_is", "inc_dnprof", "inc_pru", "inc_anp", "inc_zaz", "inc_rshk"]
+
+    for key in checkbox_keys:
+        if key not in st.session_state:
+            st.session_state[key] = False
+
+    st.markdown("### 🛠️ Настройки включаемых в анализ параметров путеизмерителя:")
+
+    c_btn, c_space = st.columns([1, 3])
+    with c_btn:
+        all_selected = all(st.session_state[k] for k in checkbox_keys)
+        btn_label = "❌ Снять все" if all_selected else "☑️ Выбрать все"
+        if st.button(btn_label, use_container_width=True):
+            new_state = not all_selected
+            for k in checkbox_keys:
+                st.session_state[k] = new_state
+            st.rerun()
+
+    col1, col2 = st.columns(2)
+
+    with col1:
+        inc_bridge_objects = st.checkbox(
+            "Включить выборку просадок > 20 мм на МОСТАХ или в Обкатке (МОСТ=1 / ОБК=1)", 
+            key="inc_bridge_objects"
+        )
+        inc_is = st.checkbox("Включить просадки на изолированных стыках (ИС)", key="inc_is")
+        inc_dnprof = st.checkbox("Включить длинные профильные неровности (ДНПРОФ)", key="inc_dnprof")
+        inc_pru = st.checkbox("Включить отклонения от уровня в кривых (ПРУ)", key="inc_pru")
+
+    with col2:
+        inc_anp = st.checkbox("Включить непогашенное ускорение (АНП)", key="inc_anp")
+        inc_zaz = st.checkbox("Включить стыковые зазоры (Заз.п / Заз.л)", key="inc_zaz")
+        inc_rshk = st.checkbox("Включить разность ширины колеи (РШК)", key="inc_rshk")
+
+    if uploaded_file is not None:
+        if st.button("Сформировать План-График ЧП-22", type="primary"):
+            with st.spinner("⏳ Выполняется анализ и формирование форм для печати..."):
+                try:
+                    excel_data = process_track_data(
+                        uploaded_file, 
+                        run_date_str=run_date_str,
+                        use_history=use_history,
+                        tolerance_m=tolerance_m,
+                        inc_bridge_objects=inc_bridge_objects,
+                        inc_is=inc_is,
+                        inc_dnprof=inc_dnprof,
+                        inc_pru=inc_pru,
+                        inc_anp=inc_anp,
+                        inc_zaz=inc_zaz,
+                        inc_rshk=inc_rshk
+                    )
                 
-                current_time = datetime.now().strftime("%d-%m-%Y_%H-%M")
-                file_title = f"CHP22_Plan_Grafik_{current_time}.xlsx"
+                    current_time = datetime.now().strftime("%d-%m-%Y_%H-%M")
+                    file_title = f"CHP22_Plan_Grafik_{current_time}.xlsx"
                 
-                st.success("✅ План-График успешно сформирован!")
+                    st.success("✅ План-График успешно сформирован!")
                 
-                st.download_button(
-                    label="📥 Скачать готовый план",
-                    data=excel_data,
-                    file_name=file_title,
-                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                )
-            except Exception as e:
-                st.error(f"❌ Ошибка при обработке данных: {str(e)}")
+                    st.download_button(
+                        label="📥 Скачать готовый план",
+                        data=excel_data,
+                        file_name=file_title,
+                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                    )
+                except Exception as e:
+                    st.error(f"❌ Ошибка при обработке данных: {str(e)}")
+
+
+if __name__ == "__main__":
+    main()
